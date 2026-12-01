@@ -21,19 +21,34 @@ from __future__ import annotations
 
 import logging
 import os
+import re as _re
 import sys
 from collections.abc import MutableMapping
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+_CUDA_DIR_RE = _re.compile(r"cuda", _re.IGNORECASE)
+# Whitespace at either end of a value or right before a path separator.
+_STRAY_SPACE_RE = _re.compile(r"^\s|\s$|\s(?=[\\/])")
+
 
 def _clean(value: str) -> str:
-    """Strip whitespace and surrounding quotes (repeatedly) from *value*."""
+    """Strip quotes and stray whitespace from a path-like *value*.
+
+    Removes surrounding whitespace / quotes and whitespace at the end of any
+    path component (``...\\v12.6 \\bin`` -> ``...\\v12.6\\bin``). Windows
+    ignores such trailing spaces when *resolving* paths, so ``isdir`` and
+    ``where nvcc`` succeed, but ``os.add_dll_directory`` does not — which is
+    exactly how CuPy ends up crashing.
+    """
     prev = None
     while prev != value:
         prev = value
         value = value.strip().strip('"').strip("'")
+    value = _re.sub(r"\s+(?=[\\/])", "", value)
+    if len(value) > 3:  # keep "C:\\" intact, drop other trailing separators
+        value = value.rstrip("\\/")
     return value
 
 
@@ -92,9 +107,24 @@ def sanitize_cuda_env(
             del env["CUDA_PATH"]
             changes.append(f"CUDA_PATH: {current!r} does not exist; unset for this process")
 
+    # CuPy also derives the toolkit root from where it finds nvrtc / nvcc on
+    # PATH, so clean CUDA entries there too (only ones with a stray space).
+    path_key = next((k for k in env if k.upper() == "PATH"), None)
+    if path_key:
+        entries = env[path_key].split(";")
+        cleaned = [
+            _clean(e) if _CUDA_DIR_RE.search(e) and _STRAY_SPACE_RE.search(e) else e
+            for e in entries
+        ]
+        fixed_entries = [f"{a!r} -> {b!r}" for a, b in zip(entries, cleaned) if a != b]
+        if fixed_entries:
+            env[path_key] = ";".join(cleaned)
+            changes.extend(f"PATH entry {f}" for f in fixed_entries)
+
     for change in changes:
         logger.warning(
-            "Repaired CUDA environment variable (fix it permanently in Windows "
-            "settings): %s", change,
+            "Repaired CUDA environment variable for this run (fix it permanently "
+            "in Windows settings, `conda env config vars list`, or "
+            "%%CONDA_PREFIX%%\\etc\\conda\\activate.d): %s", change,
         )
     return changes

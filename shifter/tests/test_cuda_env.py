@@ -50,3 +50,21 @@ def test_noop_off_windows(tmp_path):
     env = {"CUDA_PATH": str(tmp_path / "gone ")}
     assert sanitize_cuda_env(env, platform="linux") == []
     assert env == {"CUDA_PATH": str(tmp_path / "gone ")}
+
+
+def test_space_before_separator_is_removed(tmp_path):
+    root = _toolkit(tmp_path)
+    env = {"CUDA_PATH": root + " /"}
+    sanitize_cuda_env(env, platform="win32")
+    assert env["CUDA_PATH"] == root
+
+
+def test_path_entries_with_stray_space_are_cleaned():
+    good = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\bin"
+    bad = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6 \bin"
+    other = r"C:\Windows\system32\ "
+    env = {"Path": ";".join([other, bad, good + "\\"])}
+    changes = sanitize_cuda_env(env, platform="win32")
+    # Only the CUDA entry with a stray space changes; others are untouched.
+    assert env["Path"] == ";".join([other, good, good + "\\"])
+    assert len(changes) == 1
