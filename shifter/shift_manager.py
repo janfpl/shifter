@@ -38,7 +38,7 @@ class ChannelTransform:
     shift_y: int = 0
     shift_z: int = 0
     is_reference: bool = False
-    colormap: str = "green"
+    colormap: str = "magenta"
 
     # -- Future extension slots (not used in v1) --
     # scale_x: float = 1.0

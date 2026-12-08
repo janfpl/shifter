@@ -109,6 +109,8 @@ around `=`, and save. The new values apply from the next run.
 | `ROI_Y` | `2` | Height of the automatic registration ROI in Y, in voxels. Must be at least 2 × `XY_RANGE`, so raise it when you raise `XY_RANGE` | `--roi-y` |
 | `RAM_PERCENT` | `90` | Percent of system RAM the export may use. Lower it if other programs need memory during a run | `--ram` |
 | `PYRAMIDS` | `yes` | `no` skips writing low-resolution pyramid layers (faster export, but viewers such as Imaris or BigDataViewer lose their overview levels) | `--no-pyramids` |
+| `MODE` | `auto` | `auto`: a raw experiment folder (one containing `raw\stack_*` folders) gets a landmarks file, any other folder gets shifted data. `raw` / `fused` force one or the other. See [Raw data → landmarks](#raw-data--landmarks-luxendo-image-processor) | `--mode` |
+| `REF_TIMEPOINT` | empty (first) | Raw experiments only: the timepoint the shifts are measured on | `--ref-timepoint` |
 
 For example, a wider search with a taller ROI and no pyramids:
 
@@ -134,6 +136,85 @@ The GUI takes its starting values from the same constants: `DEFAULT_SEARCH_XY` a
 `DEFAULT_SEARCH_Z` for the search range, and `DEFAULT_ROI_Y` for the *Add registration ROI*
 height. Changing them there changes both the GUI and terminal runs.
 
+## Raw data → landmarks (Luxendo Image Processor)
+
+Instead of rewriting an already fused dataset, Shifter can measure the chromatic shift
+on **one tile of a raw acquisition** and write a `landmarks.lmvx.json` that the Luxendo
+Image Processor uses for *Landmarks registration*. Registration, stitching, fusion and
+chromatic correction then happen in a single Image Processor run, and because Shifter
+places the landmarks exactly, no accidental lateral shift is introduced.
+
+### In the GUI
+
+1. In **Mode**, choose **Raw data → write landmarks file**.
+2. Click **Select Experiment Folder** and pick the timestamped experiment folder (the one
+   that holds `raw\` and `processed\`). A summary shows the tiles, channels (with their
+   wavelengths) and timepoints that were found.
+3. The **tile picker** opens: every tile is shown as a colour composite of the MIP JPGs
+   Luxendo already wrote (`raw\stack_*\mip\*.max.*.jpg`), in magenta, yellow, cyan,
+   green channel order, laid out by stage position (the orientation of Luxendo's fused
+   output; *Grid indices* lays them out by the `xNN-yNN` numbers instead). Switch between
+   the XY, XZ and YZ projections (side views are stretched to true proportions), toggle
+   channels, change brightness and tile size. The tile closest to the centre of the mosaic
+   has a dashed border and is selected by default. Choose a different **Timepoint** here
+   or in the **Reference timepoint** box. Double-click a tile, or select it and click
+   **Load tile**.
+4. All channels of that tile are loaded at full resolution. The brightest channel (by its
+   MIP) is the default reference; to change it, pick another *Reference* in the file table
+   and click **Reload Tile**.
+5. Register as usual (**Add registration ROI**, **Run Auto-Registration**) and adjust the
+   shifts if needed.
+6. In **Landmarks Export**, check the table of shifts and landmark positions and click
+   **Write landmarks.lmvx.json**.
+
+**Lock X and Y** (on by default) keeps the XY search range at 0 and the X/Y shifts at 0, and
+writes every channel's X and Y exactly equal to the reference's: only the Z shift reaches
+the Image Processor. Untick it to measure and write lateral shifts too.
+
+### What is written
+
+`landmarks.lmvx.json` goes into the experiment folder, next to `raw\` and `processed\`.
+An existing file is first copied to `landmarks.lmvx.json.bak_<YYYYMMDD_HHMMSS>`. The file
+has the same structure as the one LuxViewer writes: one entry per channel of the chosen
+tile, each with one landmark labelled `LM_01`:
+
+- `stacks`, `objectives`, `cameras`, `channels`: from the raw stack's metadata
+  (e.g. `"4-x00-y01"`, `"right"`, `"right"`, `"0"`).
+- `time_points`: the reference timepoint only.
+- `notes`: the channel's wavelength, from the laser that was switched on during the
+  acquisition (falling back to the channel description, then the number in the folder
+  name; if none is found the GUI asks for it).
+- `coordinates`: `[x, y, z]` in raw-stack voxels, whole numbers. The reference channel's
+  point is the centre voxel of the stack; every other channel's point is
+  **centre − shift**. (A Shifter shift moves a channel's content to a higher index, so a
+  feature at *z* in the reference is at *z − shift* in that channel. This was checked
+  against hand-placed landmarks on real data.)
+
+`shifter_landmarks_log.json`, written alongside, records the tile, reference timepoint,
+shifts, landmark positions, confidence and registration settings.
+
+### In the Image Processor
+
+Under **Registration**, switch **Landmarks registration** on and keep **Use registration
+of reference time point for all time points** on (the default). With three or fewer
+landmark pairs the Image Processor aligns by translation only. The landmarks are set on one
+tile and the Image Processor applies the alignment to all tiles.
+
+### Headless
+
+Drag the experiment folder onto `headless_process.bat`, or run:
+
+```bash
+python -m shifter.headless D:\data\2026-12-01_114610
+python -m shifter.headless D:\data\2026-12-01_114610 --ref-timepoint 3
+```
+
+Raw experiment folders are recognised automatically (`--mode raw` forces it). Headless
+mode registers the centre tile at the reference timepoint (default: the first), with the
+brightest channel as reference and the same automatic ROI and defaults as fused data, and
+writes `landmarks.lmvx.json` as above. X and Y are locked whenever the XY range is `0`
+(the default).
+
 ## Supported Formats
 
 | Format | Extension | Notes |
@@ -151,6 +232,12 @@ All data is loaded lazily via Dask arrays to avoid loading entire volumes into m
 - On export, pyramids are regenerated for corrected volumes using block averaging (on by default; can be disabled — see Export)
 
 ## Workflow
+
+This section describes the default **Fused dataset → write shifted data** mode. For raw
+acquisitions see [Raw data → landmarks](#raw-data--landmarks-luxendo-image-processor).
+
+Channels get magenta, yellow, cyan, green, red, blue in channel order by default; each can
+be changed in the file table.
 
 ### 1. Load Data
 

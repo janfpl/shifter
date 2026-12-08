@@ -14,7 +14,7 @@ import numpy as np
 from shifter import __version__
 
 # Default colormaps in channel order.
-DEFAULT_COLORMAPS = ["green", "magenta", "cyan", "yellow", "red", "blue"]
+DEFAULT_COLORMAPS = ["magenta", "yellow", "cyan", "green", "red", "blue"]
 
 MAX_CHANNELS = 6
 
