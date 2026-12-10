@@ -91,8 +91,31 @@ The same thing from a terminal:
 ```bash
 python -m shifter.headless D:\data\sample1 D:\data\sample2
 python -m shifter.headless folders.txt --xy-range 0 --z-range 90
+type folders.txt | python -m shifter.headless -
 python -m shifter.headless --help
 ```
+
+`-` reads the folder list from standard input, in the same format as a `.txt` list.
+
+#### Applying known shifts to every folder (no registration)
+
+If you already know the shifts, for example because every sample was acquired with the
+same setup, give them with `--shift` (or `SHIFTS` in `headless_process.bat`). Registration
+is then skipped, and the same shifts are applied to every folder:
+
+```bash
+python -m shifter.headless folders.txt --shift "1:0,0,-12; 2:0,0,5"
+```
+
+Each entry is `CHANNEL:X,Y,Z` in voxels. Channels are numbered from 0 in sorted filename
+order, which is the `ch0`, `ch1`, … order that headless mode prints. Separate several
+entries with `;` or spaces inside one quoted value, or repeat `--shift`. A channel you
+don't list isn't shifted, and no brightest-channel reference is picked. `--xy-range`,
+`--z-range` and `--roi-y` are ignored. The shifts use the same sign convention as the
+`X= Y= Z=` values a registration run prints, so you can copy them from an earlier run's
+console output or `correction_metadata.json`. A folder that has fewer channels than a
+listed channel number fails, with nothing written, and the rest of the batch still runs.
+`correction_metadata.json` records the shifts under `headless_registration.fixed_shifts`.
 
 #### Changing the headless defaults
 
@@ -109,6 +132,7 @@ around `=`, and save. The new values apply from the next run.
 | `ROI_Y` | `2` | Height of the automatic registration ROI in Y, in voxels. Must be at least 2 × `XY_RANGE`, so raise it when you raise `XY_RANGE` | `--roi-y` |
 | `RAM_PERCENT` | `90` | Percent of system RAM the export may use. Lower it if other programs need memory during a run | `--ram` |
 | `PYRAMIDS` | `yes` | `no` skips writing low-resolution pyramid layers (faster export, but viewers such as Imaris or BigDataViewer lose their overview levels) | `--no-pyramids` |
+| `SHIFTS` | empty (register) | Fixed shifts applied to every folder instead of registering, e.g. `1:0,0,-12; 2:0,0,5`. See [Applying known shifts](#applying-known-shifts-to-every-folder-no-registration) | `--shift` |
 
 For example, a wider search with a taller ROI and no pyramids:
 

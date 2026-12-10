@@ -143,6 +143,71 @@ def test_main_batch_continues_after_failure() -> None:
         assert len(list(Path(d).glob("good_*_shifted"))) == 1
 
 
+def test_parse_shift_specs() -> None:
+    got = headless.parse_shift_specs(["1:0,0,-12; 2:+1,-2,5", "3:0,0,1"])
+    assert got == {1: (0, 0, -12), 2: (1, -2, 5), 3: (0, 0, 1)}, got
+    for bad in (["1:0,0"], ["x:0,0,0"], ["1:0,0,1 1:0,0,2"]):
+        try:
+            headless.parse_shift_specs(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def test_expand_inputs_stdin() -> None:
+    import io
+    old_stdin = sys.stdin
+    sys.stdin = io.StringIO("/nope/a\n/nope/b, /nope/c\n")
+    try:
+        got = headless.expand_inputs(["-"])
+    finally:
+        sys.stdin = old_stdin
+    assert got == [Path("/nope/a"), Path("/nope/b"), Path("/nope/c")], got
+
+
+def _fixed_correction(shifts: dict) -> list[str]:
+    """--shift values (X,Y,Z) that undo the applied (Z,Y,X) *shifts*."""
+    return [f"{ch}:{-dx},{-dy},{-dz}" for ch, (dz, dy, dx) in shifts.items()]
+
+
+def test_fixed_shifts_applied_to_every_folder() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        refs = {}
+        for name in ("s1", "s2"):
+            refs[name] = _make_dataset(Path(d) / name)
+        listing = Path(d) / "folders.txt"
+        listing.write_text("s1\ns2\n")
+        rc = headless.main([str(listing), "--shift", "; ".join(_fixed_correction(SHIFTS))])
+        assert rc == 0
+
+        m = 12
+        inner = (slice(m, -m),) * 3
+        for name, ref in refs.items():
+            (out,) = Path(d).glob(f"{name}_*_shifted")
+            reg = json.loads((out / "correction_metadata.json").read_text())[
+                "headless_registration"]
+            assert "fixed" in reg["algorithm"], reg
+            assert [r["channel_index"] for r in reg["fixed_shifts"]] == [0, 1, 2]
+            for ch, scale in SCALES.items():
+                with h5py.File(out / f"ch{ch}.lux.h5", "r") as f:
+                    got = f["Data"][inner]
+                expected = (ref.astype(np.float64) * scale).astype(np.uint16)[inner]
+                assert np.array_equal(got, expected), f"{name} ch{ch} not aligned"
+
+
+def test_fixed_shift_channel_out_of_range_fails() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "s1"
+        _make_dataset(src)
+        try:
+            headless.process_folder(src, fixed_shifts={5: (0, 0, 1)})
+        except ValueError as exc:
+            assert "only 3 channels" in str(exc), exc
+        else:
+            raise AssertionError("out-of-range channel accepted")
+        assert list(Path(d).glob("*_shifted")) == []
+
+
 def test_single_channel_folder_is_skipped() -> None:
     with tempfile.TemporaryDirectory() as d:
         single = Path(d) / "single"

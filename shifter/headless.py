@@ -17,6 +17,12 @@ Usage::
     python -m shifter.headless D:\\data\\sample1
     python -m shifter.headless D:\\data\\sample1 D:\\data\\sample2
     python -m shifter.headless folders.txt
+    type folders.txt | python -m shifter.headless -
+    python -m shifter.headless folders.txt --shift "1:0,0,-12; 2:0,0,5"
+
+``-`` reads the folder list from standard input. ``--shift`` skips
+registration and applies the same fixed shifts (channel ``N`` in sorted
+filename order, ``X,Y,Z`` in voxels) to every folder.
 
 A ``.txt`` file lists folders separated by commas and/or new lines; lines
 starting with ``#`` are ignored and relative paths are resolved against the
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 import time
 import traceback
@@ -72,6 +79,9 @@ def expand_inputs(inputs: list[str]) -> list[Path]:
     """Turn command-line arguments (folders and/or list files) into folders."""
     folders: list[Path] = []
     for raw in inputs:
+        if raw.strip() == "-":
+            folders.extend(parse_folder_list(sys.stdin.read(), Path.cwd()))
+            continue
         p = Path(raw.strip().strip('"'))
         if p.is_file():
             folders.extend(
@@ -83,6 +93,32 @@ def expand_inputs(inputs: list[str]) -> list[Path]:
         else:
             folders.append(p)
     return folders
+
+
+_SHIFT_RE = re.compile(r"^(\d+):([+-]?\d+),([+-]?\d+),([+-]?\d+)$")
+
+
+def parse_shift_specs(values: list[str]) -> dict[int, tuple[int, int, int]]:
+    """Parse ``N:X,Y,Z`` shift specs into ``{channel: (x, y, z)}``.
+
+    Each value may hold several specs separated by whitespace or ``;``.
+    Raises ``ValueError`` on a malformed spec or a channel given twice.
+    """
+    shifts: dict[int, tuple[int, int, int]] = {}
+    for value in values:
+        for spec in re.split(r"[;\s]+", value.strip().strip('"')):
+            if not spec:
+                continue
+            m = _SHIFT_RE.match(spec)
+            if not m:
+                raise ValueError(
+                    f"Bad shift '{spec}': expected CHANNEL:X,Y,Z, e.g. 1:0,0,-12"
+                )
+            ch = int(m.group(1))
+            if ch in shifts:
+                raise ValueError(f"Shift for channel {ch} given more than once")
+            shifts[ch] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    return shifts
 
 
 # --------------------------------------------------------------------------- #
@@ -174,8 +210,14 @@ def process_folder(
     ram_percent: int = DEFAULT_RAM_PERCENT,
     write_pyramids: bool = True,
     use_gpu: bool | None = None,
+    fixed_shifts: dict[int, tuple[int, int, int]] | None = None,
 ) -> Path:
-    """Register and export one folder. Returns the output folder."""
+    """Register and export one folder. Returns the output folder.
+
+    With *fixed_shifts* (``{channel index: (x, y, z)}``, channels in sorted
+    filename order) registration is skipped: those shifts are applied as given
+    and unlisted channels stay at zero.
+    """
     from shifter.data_loader import H5Loader, validate_channels
     from shifter.export_engine import run_export_h5
     from shifter.h5_utils import H5FileManager
@@ -207,6 +249,12 @@ def process_folder(
         ok, msg = validate_channels(loaders)
         if not ok:
             raise ValueError(msg)
+
+        if fixed_shifts is not None:
+            return _export_fixed(
+                folder, files, loaders, out_dir, fixed_shifts,
+                ram_percent, write_pyramids,
+            )
 
         shape = (
             min(ld.shape[0] for ld in loaders),
@@ -319,6 +367,80 @@ def process_folder(
         file_manager.close_all()
 
 
+def _export_fixed(
+    folder: Path,
+    files: list[Path],
+    loaders: list[Any],
+    out_dir: Path,
+    fixed_shifts: dict[int, tuple[int, int, int]],
+    ram_percent: int,
+    write_pyramids: bool,
+) -> Path:
+    """Export *loaders* with user-given shifts (no registration)."""
+    from shifter.export_engine import run_export_h5
+    from shifter.memory import release_memory
+    from shifter.perf_logger import log_event, setup_perf_log
+    from shifter.shift_manager import ShiftManager
+    from shifter.utils import load_metadata, save_metadata
+
+    bad = sorted(ch for ch in fixed_shifts if ch >= len(files))
+    if bad:
+        raise ValueError(
+            f"Shift given for channel(s) {bad}, but this folder has only "
+            f"{len(files)} channels (0-{len(files) - 1})"
+        )
+
+    out_dir.mkdir(parents=True)
+    setup_perf_log(out_dir)
+    log_event(f"Headless processing (fixed shifts) | source={folder}")
+
+    # The reference is only a label here: the first channel with no shift given.
+    unshifted = [i for i in range(len(files)) if i not in fixed_shifts]
+    ref = unshifted[0] if unshifted else -1
+
+    shift_manager = ShiftManager()
+    shift_manager.init_channels([p.name for p in files], ref, ["gray"] * len(files))
+    print(f"  Channels ({len(files)}), fixed shifts (no registration):")
+    record = []
+    for i, p in enumerate(files):
+        x, y, z = fixed_shifts.get(i, (0, 0, 0))
+        for axis, val in (("x", x), ("y", y), ("z", z)):
+            shift_manager.set_shift(i, axis, val)
+        tag = "  (not shifted)" if i not in fixed_shifts else ""
+        print(f"    ch{i} {p.name}: X={x:+d} Y={y:+d} Z={z:+d}{tag}")
+        record.append({"channel_index": i, "filename": p.name,
+                       "shift_x": x, "shift_y": y, "shift_z": z})
+    log_event(
+        "Fixed shifts: "
+        + ", ".join(f"ch{r['channel_index']}=({r['shift_x']},{r['shift_y']},"
+                    f"{r['shift_z']})" for r in record)
+    )
+
+    meta = loaders[max(ref, 0)].h5_metadata
+    voxel_xy = meta.get("voxel_size_xy_um") or 1.0
+    voxel_z = meta.get("voxel_size_z_um") or 1.0
+
+    print(f"  Exporting to {out_dir}")
+    bar = _ProgressPrinter("Export")
+    meta_path = run_export_h5(
+        loaders, shift_manager, out_dir, ram_percent,
+        progress_callback=bar,
+        voxel_xy=voxel_xy, voxel_z=voxel_z,
+        write_pyramids=write_pyramids,
+    )
+    bar.finish()
+    release_memory(context="export")
+
+    metadata = load_metadata(meta_path)
+    metadata["headless_registration"] = {
+        "source_folder": str(folder),
+        "algorithm": "none (fixed shifts given with --shift)",
+        "fixed_shifts": record,
+    }
+    save_metadata(metadata, out_dir)
+    return out_dir
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
@@ -330,7 +452,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "inputs", nargs="+",
-        help="Data folder(s), or .txt file(s) listing folders (comma or newline separated).",
+        help="Data folder(s), .txt file(s) listing folders (comma or newline "
+             "separated), or - to read the list from standard input.",
     )
     parser.add_argument("--xy-range", type=int, default=DEFAULT_SEARCH_XY,
                         help=f"XY search range in voxels (default {DEFAULT_SEARCH_XY})")
@@ -342,7 +465,19 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"Export RAM allocation percent (default {DEFAULT_RAM_PERCENT})")
     parser.add_argument("--no-pyramids", action="store_true",
                         help="Do not write low-resolution pyramid layers")
+    parser.add_argument(
+        "--shift", action="append", default=[], metavar="N:X,Y,Z",
+        help="Skip registration and shift channel N (0-based, sorted filename "
+             "order) by X,Y,Z voxels in every folder. Repeat it, or separate "
+             "several with spaces or ';' in one quoted value, e.g. "
+             "--shift \"1:0,0,-12; 2:0,0,5\". Unlisted channels are not shifted. "
+             "The search-range and ROI options are ignored.",
+    )
     args = parser.parse_args(argv)
+    try:
+        fixed_shifts = parse_shift_specs(args.shift) if args.shift else None
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from shifter.logging_setup import configure_logging
     configure_logging()
@@ -353,6 +488,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(f"{len(folders)} folder(s) to process.")
+    if fixed_shifts is not None:
+        print("Fixed shifts, no registration: " + ", ".join(
+            f"ch{ch}=X{x:+d} Y{y:+d} Z{z:+d}"
+            for ch, (x, y, z) in sorted(fixed_shifts.items())))
     outcomes: list[tuple[Path, str]] = []
     for i, folder in enumerate(folders, start=1):
         print(f"\n[{i}/{len(folders)}] {folder}")
@@ -365,6 +504,7 @@ def main(argv: list[str] | None = None) -> int:
                 roi_y=args.roi_y,
                 ram_percent=args.ram,
                 write_pyramids=not args.no_pyramids,
+                fixed_shifts=fixed_shifts,
             )
             mins = (time.monotonic() - t0) / 60
             print(f"  Done in {mins:.1f} min -> {out}")

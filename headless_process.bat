@@ -15,6 +15,8 @@ rem  For each folder: the brightest channel becomes the reference,
 rem  Mutual Information finds the shifts on the automatic ROI, and
 rem  corrected .lux.h5 files are written to a new folder next to the
 rem  source, named  <folder>_MMDDYY_HHMM_shifted
+rem  (If SHIFTS is set below, registration is skipped and those same
+rem  shifts are applied to every folder instead.)
 rem ================================================================
 
 rem ================================================================
@@ -46,12 +48,22 @@ set "RAM_PERCENT=90"
 rem  Write low-resolution pyramid layers: yes or no.
 set "PYRAMIDS=yes"
 
+rem  Fixed shifts. Leave empty to find the shifts by registration.
+rem  If set, registration is skipped and the SAME shifts are applied to
+rem  every folder. Format: CHANNEL:X,Y,Z in voxels, several separated
+rem  by ";". Channels are numbered from 0 in filename order; channels
+rem  not listed are not shifted. XY_RANGE, Z_RANGE and ROI_Y are then
+rem  ignored. Example: shift channel 1 by -12 in Z, channel 2 by +5 in Z:
+rem      set "SHIFTS=1:0,0,-12; 2:0,0,5"
+set "SHIFTS="
+
 rem ================================================================
 rem  Nothing below here should need changing
 rem ================================================================
 
 set "OPTS=--xy-range %XY_RANGE% --z-range %Z_RANGE% --roi-y %ROI_Y% --ram %RAM_PERCENT%"
 if /i "%PYRAMIDS%"=="no" set "OPTS=%OPTS% --no-pyramids"
+if defined SHIFTS set "OPTS=%OPTS% --shift "%SHIFTS%""
 
 if defined CONDA_ROOT goto :check_root
 
