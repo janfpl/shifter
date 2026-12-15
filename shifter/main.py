@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,14 @@ def main() -> None:
 
     # Qt is importable now — capture its own warnings/fatals too.
     install_diagnostics()
+
+    # Render layers asynchronously by default: napari then loads full-resolution
+    # tiles in a background thread and keeps showing the current lower-
+    # resolution image meanwhile, instead of freezing the window on zoom.
+    # Set through the environment so it applies to this session only and does
+    # not change the user's saved napari preferences; set NAPARI_ASYNC=0 to
+    # opt out (the widget also has a checkbox).
+    os.environ.setdefault("NAPARI_ASYNC", "1")
 
     try:
         import napari
