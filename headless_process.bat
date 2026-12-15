@@ -20,6 +20,9 @@ rem  A raw experiment folder (one containing raw\stack_... folders) is
 rem  handled differently: the centre tile is registered and
 rem  landmarks.lmvx.json is written into the experiment folder for the
 rem  Luxendo Image Processor. No data is rewritten.
+rem  (If SHIFTS is set below, registration is skipped and those same
+rem  shifts are applied to every fused folder instead; raw experiment
+rem  folders are skipped.)
 rem ================================================================
 
 rem ================================================================
@@ -61,6 +64,15 @@ rem  Raw experiments: reference timepoint (e.g. 0). Leave empty to use
 rem  the first timepoint.
 set "REF_TIMEPOINT="
 
+rem  Fixed shifts. Leave empty to find the shifts by registration.
+rem  If set, registration is skipped and the SAME shifts are applied to
+rem  every folder. Format: CHANNEL:X,Y,Z in voxels, several separated
+rem  by ";". Channels are numbered from 0 in filename order; channels
+rem  not listed are not shifted. XY_RANGE, Z_RANGE and ROI_Y are then
+rem  ignored. Example: shift channel 1 by -12 in Z, channel 2 by +5 in Z:
+rem      set "SHIFTS=1:0,0,-12; 2:0,0,5"
+set "SHIFTS="
+
 rem ================================================================
 rem  Nothing below here should need changing
 rem ================================================================
@@ -69,6 +81,7 @@ set "OPTS=--xy-range %XY_RANGE% --z-range %Z_RANGE% --roi-y %ROI_Y% --ram %RAM_P
 if /i "%PYRAMIDS%"=="no" set "OPTS=%OPTS% --no-pyramids"
 set "OPTS=%OPTS% --mode %MODE%"
 if defined REF_TIMEPOINT set "OPTS=%OPTS% --ref-timepoint %REF_TIMEPOINT%"
+if defined SHIFTS set "OPTS=%OPTS% --shift "%SHIFTS%""
 
 if defined CONDA_ROOT goto :check_root
 
