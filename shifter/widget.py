@@ -36,6 +36,9 @@ from qtpy.QtWidgets import (
     QAbstractItemView,
     QRadioButton,
     QButtonGroup,
+    QInputDialog,
+    QApplication,
+    QDialog,
 )
 
 from shifter.data_loader import (
@@ -66,6 +69,17 @@ from shifter.mip_panel import assemble_channel_panel, build_crosshair_overlay, c
 from shifter.preview_engine import extract_subvolume, generate_preview
 from shifter.headless import DEFAULT_ROI_Y, DEFAULT_SEARCH_XY, DEFAULT_SEARCH_Z
 from shifter.registration_runner import register_channels
+from shifter.landmarks import (
+    LANDMARKS_FILENAME,
+    build_landmarks,
+    centre_voxel,
+    channels_from_raw,
+    landmark_position,
+    log_record,
+    write_landmarks,
+    write_log,
+)
+from shifter.raw_scanner import RawExperiment, centre_tile, scan_raw_experiment
 from shifter.shift_manager import ShiftManager
 from shifter.utils import (
     DEFAULT_COLORMAPS,
@@ -90,10 +104,10 @@ from shifter.registration import (
 
 # Available napari colormaps for the dropdown.
 COLORMAP_OPTIONS = [
-    "green",
     "magenta",
-    "cyan",
     "yellow",
+    "cyan",
+    "green",
     "red",
     "blue",
     "gray",
@@ -521,7 +535,7 @@ class DeformablePreviewWorker(QThread):
                 (
                     f"{self.filenames[ch_i]}_deformable_preview",
                     corrected,
-                    self.colormaps.get(ch_i, "green"),
+                    self.colormaps.get(ch_i, DEFAULT_COLORMAPS[0]),
                 )
             )
 
@@ -546,6 +560,15 @@ class ChromaticShiftWidget(QWidget):
 
         # Per-channel confidence scores (channel_index -> confidence float).
         self._confidence_scores: dict[int, float] = {}
+
+        # Workflow mode: "fused" (register + rewrite data) or "raw" (register one
+        # raw tile + write landmarks.lmvx.json for the Luxendo Image Processor).
+        self._mode: str = "fused"
+        self._raw_experiment: RawExperiment | None = None
+        self._raw_tile_stack: str | None = None
+        self._raw_files_by_path: dict[str, Any] = {}
+        self._raw_loaded_files: list[Any] = []  # RawChannelFile per loader
+        self._raw_wavelength_override: dict[int, str] = {}
 
         # Format state: "bigtiff" or "h5".
         self._input_format: str = "h5"
@@ -582,11 +605,16 @@ class ChromaticShiftWidget(QWidget):
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
 
+        layout.addWidget(self._build_mode_section())
         layout.addWidget(self._build_data_section())
         layout.addWidget(self._build_shift_section())
         layout.addWidget(self._build_registration_section())
         layout.addWidget(self._build_preview_section())
-        layout.addWidget(self._build_export_section())
+        self._export_group = self._build_export_section()
+        layout.addWidget(self._export_group)
+        self._landmarks_group = self._build_landmarks_section()
+        layout.addWidget(self._landmarks_group)
+        self._apply_mode_visibility()
 
         layout.addStretch()
         container.setLayout(layout)
@@ -594,11 +622,36 @@ class ChromaticShiftWidget(QWidget):
         outer.addWidget(scroll)
         self.setLayout(outer)
 
+    # ---- Mode Section -------------------------------------------------- #
+
+    def _build_mode_section(self) -> QGroupBox:
+        grp = QGroupBox("Mode")
+        lay = QVBoxLayout()
+        self.combo_mode = QComboBox()
+        self.combo_mode.addItem("Fused dataset → write shifted data", "fused")
+        self.combo_mode.addItem("Raw data → write landmarks file", "raw")
+        self.combo_mode.setToolTip(
+            "Fused: register channels of a registered/fused dataset and write "
+            "corrected copies.\nRaw: pick one tile of a raw Luxendo acquisition, "
+            "register its channels and write landmarks.lmvx.json for the "
+            "Image Processor's landmarks registration."
+        )
+        self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
+        lay.addWidget(self.combo_mode)
+        grp.setLayout(lay)
+        return grp
+
     # ---- Data Loading Section ---------------------------------------- #
 
     def _build_data_section(self) -> QGroupBox:
         grp = QGroupBox("Data Loading")
         lay = QVBoxLayout()
+
+        # Fused-mode source controls (format + directory).
+        self._fused_source_widget = QWidget()
+        fused_lay = QVBoxLayout()
+        fused_lay.setContentsMargins(0, 0, 0, 0)
+        self._fused_source_widget.setLayout(fused_lay)
 
         # Format selector
         row_format = QHBoxLayout()
@@ -608,7 +661,7 @@ class ChromaticShiftWidget(QWidget):
         self.combo_format.setCurrentIndex(1)
         self.combo_format.currentIndexChanged.connect(self._on_format_changed)
         row_format.addWidget(self.combo_format)
-        lay.addLayout(row_format)
+        fused_lay.addLayout(row_format)
 
         # Directory selector
         row_dir = QHBoxLayout()
@@ -619,7 +672,12 @@ class ChromaticShiftWidget(QWidget):
         self.lbl_dir.setPlaceholderText("No directory selected")
         row_dir.addWidget(self.btn_select_dir)
         row_dir.addWidget(self.lbl_dir)
-        lay.addLayout(row_dir)
+        fused_lay.addLayout(row_dir)
+        lay.addWidget(self._fused_source_widget)
+
+        # Raw-mode source controls (experiment folder, timepoint, tile).
+        self._raw_source_widget = self._build_raw_source_widget()
+        lay.addWidget(self._raw_source_widget)
 
         # File table: checkbox | filename | channel order | reference radio | colormap
         self.file_table = QTableWidget(0, 5)
@@ -697,6 +755,111 @@ class ChromaticShiftWidget(QWidget):
         self.btn_apply_pyramid.setEnabled(False)
         self.btn_apply_pyramid.clicked.connect(self._on_apply_pyramid_range)
         lay.addWidget(self.btn_apply_pyramid)
+
+        grp.setLayout(lay)
+        return grp
+
+    def _build_raw_source_widget(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        row_dir = QHBoxLayout()
+        self.btn_select_raw = QPushButton("Select Experiment Folder")
+        self.btn_select_raw.setToolTip(
+            "The timestamped experiment folder that holds the raw\\ and "
+            "processed\\ folders (selecting the raw\\ folder itself also works)."
+        )
+        self.btn_select_raw.clicked.connect(self._on_select_raw_folder)
+        self.lbl_raw_dir = QLineEdit()
+        self.lbl_raw_dir.setReadOnly(True)
+        self.lbl_raw_dir.setPlaceholderText("No experiment folder selected")
+        row_dir.addWidget(self.btn_select_raw)
+        row_dir.addWidget(self.lbl_raw_dir)
+        lay.addLayout(row_dir)
+
+        self.lbl_raw_summary = QLabel("")
+        self.lbl_raw_summary.setWordWrap(True)
+        self.lbl_raw_summary.setStyleSheet("color: #888; font-size: 11px;")
+        lay.addWidget(self.lbl_raw_summary)
+
+        row_tp = QHBoxLayout()
+        row_tp.addWidget(QLabel("Reference timepoint:"))
+        self.combo_raw_tp = QComboBox()
+        self.combo_raw_tp.setToolTip(
+            "Timepoint the shifts are measured on. The Image Processor applies "
+            "the landmark registration of this timepoint to all timepoints."
+        )
+        self.combo_raw_tp.currentIndexChanged.connect(self._on_raw_tp_changed)
+        row_tp.addWidget(self.combo_raw_tp)
+        lay.addLayout(row_tp)
+
+        row_tile = QHBoxLayout()
+        self.btn_choose_tile = QPushButton("Choose Tile\u2026")
+        self.btn_choose_tile.setEnabled(False)
+        self.btn_choose_tile.clicked.connect(self._on_choose_tile)
+        self.lbl_raw_tile = QLabel("No tile loaded")
+        row_tile.addWidget(self.btn_choose_tile)
+        row_tile.addWidget(self.lbl_raw_tile, stretch=1)
+        lay.addLayout(row_tile)
+
+        w.setLayout(lay)
+        return w
+
+    # ---- Landmarks Export Section (raw mode) -------------------------- #
+
+    def _build_landmarks_section(self) -> QGroupBox:
+        grp = QGroupBox("Landmarks Export")
+        lay = QVBoxLayout()
+
+        self.chk_lock_xy = QCheckBox("Lock X and Y (write the Z shift only)")
+        self.chk_lock_xy.setChecked(True)
+        self.chk_lock_xy.setToolTip(
+            "Every channel's landmark gets exactly the reference's X and Y, so "
+            "the Image Processor cannot add a lateral shift. While ticked, the "
+            "XY search range is 0 and X/Y shifts stay 0."
+        )
+        self.chk_lock_xy.toggled.connect(self._on_lock_xy_toggled)
+        lay.addWidget(self.chk_lock_xy)
+
+        self.landmark_table = QTableWidget(0, 5)
+        self.landmark_table.setHorizontalHeaderLabels(
+            ["Channel", "Wavelength", "Shift X, Y, Z", "Landmark X, Y, Z", ""]
+        )
+        self.landmark_table.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.Stretch
+        )
+        self.landmark_table.setColumnHidden(4, True)
+        self.landmark_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.landmark_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.landmark_table.verticalHeader().setVisible(False)
+        lay.addWidget(self.landmark_table)
+
+        self.lbl_landmarks_rule = QLabel(
+            "Reference at the stack centre; other channels at centre \u2212 shift "
+            "(raw-stack voxels, label LM_01)."
+        )
+        self.lbl_landmarks_rule.setWordWrap(True)
+        self.lbl_landmarks_rule.setStyleSheet("color: #888; font-size: 11px;")
+        lay.addWidget(self.lbl_landmarks_rule)
+
+        self.lbl_landmarks_out = QLabel("Output: \u2014")
+        self.lbl_landmarks_out.setWordWrap(True)
+        lay.addWidget(self.lbl_landmarks_out)
+
+        self.btn_write_landmarks = QPushButton(f"Write {LANDMARKS_FILENAME}")
+        self.btn_write_landmarks.setEnabled(False)
+        self.btn_write_landmarks.clicked.connect(self._on_write_landmarks)
+        lay.addWidget(self.btn_write_landmarks)
+
+        hint = QLabel(
+            "In the Image Processor: Registration \u2192 Landmarks registration ON; "
+            "keep \u2018Use registration of reference time point for all time "
+            "points\u2019 ON."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888; font-size: 11px;")
+        lay.addWidget(hint)
 
         grp.setLayout(lay)
         return grp
@@ -1102,14 +1265,7 @@ class ChromaticShiftWidget(QWidget):
                 self.combo_format.setCurrentIndex(0 if self._input_format == "bigtiff" else 1)
                 self.combo_format.blockSignals(False)
                 return
-            self._close_loaders()
-            self._on_clear_preview()
-            layers_to_remove = [l for l in self.viewer.layers if l.name.startswith("ch")]
-            for l in layers_to_remove:
-                self.viewer.layers.remove(l)
-            self.file_table.setRowCount(0)
-            self.shift_manager = ShiftManager()
-            self._rebuild_shift_table()
+            self._unload_all()
             self.lbl_dir.clear()
 
         self._input_format = new_format
@@ -1118,6 +1274,351 @@ class ChromaticShiftWidget(QWidget):
             self.lbl_output_format.setText("Output format: Luxendo H5 (.lux.h5)")
         else:
             self.lbl_output_format.setText("Output format: BigTIFF")
+
+    def _unload_all(self) -> None:
+        """Unload all channels and clear the tables and channel layers."""
+        self._close_loaders()
+        self._on_clear_preview()
+        layers_to_remove = [l for l in self.viewer.layers if l.name.startswith("ch")]
+        for l in layers_to_remove:
+            self.viewer.layers.remove(l)
+        self.file_table.setRowCount(0)
+        self.shift_manager = ShiftManager()
+        self._confidence_scores.clear()
+        self._raw_loaded_files = []
+        self._rebuild_shift_table()
+        self._rebuild_registration_channels()
+
+    # ------------------------------------------------------------------ #
+    # Mode (fused / raw)
+    # ------------------------------------------------------------------ #
+
+    def _is_raw_mode(self) -> bool:
+        return self._mode == "raw"
+
+    def _xy_locked(self) -> bool:
+        return self._is_raw_mode() and self.chk_lock_xy.isChecked()
+
+    def _on_mode_changed(self, _index: int) -> None:
+        new_mode = self.combo_mode.currentData() or "fused"
+        if new_mode == self._mode:
+            return
+        if self.loaders:
+            ans = QMessageBox.question(
+                self,
+                "Change Mode",
+                "Changing the mode will unload all data. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                self.combo_mode.blockSignals(True)
+                self.combo_mode.setCurrentIndex(0 if self._mode == "fused" else 1)
+                self.combo_mode.blockSignals(False)
+                return
+            self._unload_all()
+        else:
+            self.file_table.setRowCount(0)
+
+        self._mode = new_mode
+        if new_mode == "raw":
+            # Raw stacks are Luxendo H5.
+            self.combo_format.blockSignals(True)
+            self.combo_format.setCurrentIndex(1)
+            self.combo_format.blockSignals(False)
+            self._input_format = "h5"
+            # Remember the fused-mode XY range to restore it when switching back.
+            self._fused_xy_range = self.spin_sr_xy.value()
+            self._xy_range_before_lock = self.spin_sr_xy.value()
+        else:
+            self.spin_sr_xy.setValue(getattr(self, "_fused_xy_range", DEFAULT_SEARCH_XY))
+        self._apply_mode_visibility()
+        self._apply_xy_lock_state()
+
+    def _apply_mode_visibility(self) -> None:
+        raw = self._is_raw_mode()
+        self._fused_source_widget.setVisible(not raw)
+        self._raw_source_widget.setVisible(raw)
+        self._export_group.setVisible(not raw)
+        self._landmarks_group.setVisible(raw)
+        self.btn_load.setText("Reload Tile" if raw else "Load Data")
+        self.btn_load.setToolTip(
+            "Reload the tile's channels, e.g. after changing the reference channel."
+            if raw else ""
+        )
+
+    def _apply_xy_lock_state(self) -> None:
+        """Enforce the X/Y lock: XY search range 0 and X/Y shifts fixed at 0."""
+        locked = self._xy_locked()
+        if locked:
+            if self.spin_sr_xy.value() != 0:
+                self.spin_sr_xy.setValue(0)
+            changed = False
+            for i in range(len(self.shift_manager)):
+                t = self.shift_manager[i]
+                if t.shift_x or t.shift_y:
+                    self.shift_manager.set_shift(i, "x", 0)
+                    self.shift_manager.set_shift(i, "y", 0)
+                    changed = True
+            if changed:
+                self._rebuild_shift_table()
+        self.spin_sr_xy.setEnabled(not locked)
+        self.spin_sr_xy.setToolTip(
+            "Locked to 0 while 'Lock X and Y' is ticked (Landmarks Export)."
+            if locked else "0 = no XY search: only the Z shift is registered."
+        )
+        for row in range(self.shift_table.rowCount()):
+            if row >= len(self.shift_manager):
+                break
+            t = self.shift_manager[row]
+            for col in (2, 3):
+                spin = self.shift_table.cellWidget(row, col)
+                if spin is not None:
+                    spin.setEnabled(not t.is_reference and not locked)
+        self._refresh_landmark_preview()
+
+    def _on_lock_xy_toggled(self, checked: bool) -> None:
+        if checked:
+            self._xy_range_before_lock = self.spin_sr_xy.value()
+        elif self.spin_sr_xy.value() == 0:
+            prev = getattr(self, "_xy_range_before_lock", 0)
+            self.spin_sr_xy.setValue(prev if prev > 0 else 3)
+        self._apply_xy_lock_state()
+
+    # ------------------------------------------------------------------ #
+    # Raw data: experiment folder, timepoint, tile
+    # ------------------------------------------------------------------ #
+
+    def _on_select_raw_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Select Experiment Folder")
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            exp = scan_raw_experiment(path)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Not a raw experiment", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+
+        if self.loaders:
+            self._unload_all()
+        self._raw_experiment = exp
+        self._raw_tile_stack = None
+        self.lbl_raw_dir.setText(str(exp.root))
+        summary = exp.summary()
+        if exp.warnings:
+            summary += "\n\u26a0 " + "\n\u26a0 ".join(exp.warnings[:5])
+            if len(exp.warnings) > 5:
+                summary += f"\n\u2026 and {len(exp.warnings) - 5} more"
+        self.lbl_raw_summary.setText(summary)
+        self.lbl_raw_tile.setText("No tile loaded")
+        self.lbl_landmarks_out.setText(f"Output: {exp.root / LANDMARKS_FILENAME}")
+
+        self.combo_raw_tp.blockSignals(True)
+        self.combo_raw_tp.clear()
+        for tp in exp.time_points:
+            self.combo_raw_tp.addItem(f"{tp:05d}", tp)
+        self.combo_raw_tp.setCurrentIndex(0)
+        self.combo_raw_tp.blockSignals(False)
+        self.btn_choose_tile.setEnabled(True)
+
+        # Go straight on to picking a tile.
+        self._on_choose_tile()
+
+    def _raw_time_point(self) -> int | None:
+        tp = self.combo_raw_tp.currentData()
+        return None if tp is None else int(tp)
+
+    def _on_choose_tile(self) -> None:
+        exp = self._raw_experiment
+        if exp is None:
+            return
+        from shifter.tile_picker import TilePickerDialog
+
+        dlg = TilePickerDialog(
+            exp,
+            time_point=self._raw_time_point(),
+            selected_stack=self._raw_tile_stack,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.Accepted or dlg.selected_tile is None:
+            return
+        # The picker has its own timepoint selector: keep the two in step.
+        idx = self.combo_raw_tp.findData(dlg.time_point)
+        if idx >= 0 and idx != self.combo_raw_tp.currentIndex():
+            self.combo_raw_tp.blockSignals(True)
+            self.combo_raw_tp.setCurrentIndex(idx)
+            self.combo_raw_tp.blockSignals(False)
+        self._raw_tile_stack = dlg.selected_tile.stack
+        self._load_raw_tile()
+
+    def _on_raw_tp_changed(self, _index: int) -> None:
+        if self._raw_tile_stack is not None:
+            self._load_raw_tile()
+
+    def _load_raw_tile(self) -> None:
+        """Fill the file table with the chosen tile's channels and load them."""
+        exp = self._raw_experiment
+        tp = self._raw_time_point()
+        if exp is None or self._raw_tile_stack is None or tp is None:
+            return
+        tile = exp.tile(self._raw_tile_stack)
+        files = tile.channel_files(tp)
+        if not files:
+            QMessageBox.warning(
+                self, "No data",
+                f"Tile {tile.stack} has no stacks at timepoint {tp:05d}.",
+            )
+            return
+        if len(files) > MAX_CHANNELS:
+            QMessageBox.warning(
+                self, "Too many channels",
+                f"Only the first {MAX_CHANNELS} of {len(files)} channels are loaded.",
+            )
+            files = files[:MAX_CHANNELS]
+
+        from shifter.mosaic import stack_brightness
+
+        brightness = [stack_brightness(f) for f in files]
+        ref_row = 0
+        if all(b is not None for b in brightness):
+            ref_row = int(np.argmax(brightness))
+
+        self._raw_files_by_path = {str(f.path): f for f in files}
+        self._raw_wavelength_override = {}
+        # Shown in the tables; layers become "ch0_561" etc.
+        names = [f.wavelength or f"ch{f.channel}" for f in files]
+        self._populate_file_table([f.path for f in files], display_names=names,
+                                  reference_row=ref_row)
+
+        vox = files[0].voxel_size_um
+        if vox:
+            self.spin_voxel_xy.setValue(vox[0])
+            self.spin_voxel_z.setValue(vox[2])
+            self.lbl_voxel_source.setText("from raw metadata JSON")
+            self.lbl_voxel_source.setVisible(True)
+
+        centre = " (centre tile)" if tile.stack == centre_tile(exp.tiles).stack else ""
+        self.lbl_raw_tile.setText(f"Tile {tile.stack}{centre} \u00b7 timepoint {tp:05d}")
+        self._on_load_data()
+
+    # ------------------------------------------------------------------ #
+    # Raw data: landmarks
+    # ------------------------------------------------------------------ #
+
+    def _landmark_centre(self) -> tuple[int, int, int] | None:
+        ref = self.shift_manager.reference_index
+        if not self.loaders or ref is None:
+            return None
+        return centre_voxel(tuple(self.loaders[ref].shape[:3]))
+
+    def _refresh_landmark_preview(self) -> None:
+        if not hasattr(self, "landmark_table"):
+            return
+        files = self._raw_loaded_files
+        centre = self._landmark_centre()
+        ready = (
+            self._is_raw_mode()
+            and bool(files)
+            and centre is not None
+            and len(files) == len(self.shift_manager)
+        )
+        self.btn_write_landmarks.setEnabled(ready)
+        if not ready:
+            self.landmark_table.setRowCount(0)
+            return
+        locked = self._xy_locked()
+        self.landmark_table.setRowCount(len(files))
+        for i, rf in enumerate(files):
+            t = self.shift_manager[i]
+            shift = (0, 0, 0) if t.is_reference else (t.shift_x, t.shift_y, t.shift_z)
+            pos = landmark_position(centre, shift, lock_xy=locked)
+            wl = self._raw_wavelength_override.get(i, rf.wavelength) or "?"
+            ref = " (ref)" if t.is_reference else ""
+            shown_shift = (0, 0, shift[2]) if locked else shift
+            for col, text in enumerate([
+                f"ch{rf.channel}{ref}",
+                wl,
+                ", ".join(f"{v:+d}" for v in shown_shift),
+                ", ".join(str(v) for v in pos),
+            ]):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                self.landmark_table.setItem(i, col, item)
+
+    def _on_write_landmarks(self) -> None:
+        exp = self._raw_experiment
+        files = self._raw_loaded_files
+        ref = self.shift_manager.reference_index
+        centre = self._landmark_centre()
+        tp = self._raw_time_point()
+        if exp is None or not files or ref is None or centre is None or tp is None:
+            QMessageBox.warning(self, "Nothing to write", "Load a tile first.")
+            return
+
+        # Every landmark needs its wavelength in "notes": ask for missing ones.
+        for i, rf in enumerate(files):
+            if self._raw_wavelength_override.get(i) or rf.wavelength:
+                continue
+            text, ok = QInputDialog.getText(
+                self,
+                "Wavelength missing",
+                f"No wavelength was found in the metadata of channel {rf.channel}.\n"
+                "Enter it (e.g. 488), or leave empty:",
+            )
+            if not ok:
+                return
+            self._raw_wavelength_override[i] = text.strip()
+
+        path = exp.root / LANDMARKS_FILENAME
+        if path.exists():
+            ans = QMessageBox.question(
+                self,
+                "Replace landmarks?",
+                f"{path} already exists.\n\nIt will be backed up (as "
+                f"{LANDMARKS_FILENAME}.bak_<date_time>) and replaced. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+
+        locked = self._xy_locked()
+        shifts = {}
+        for i in range(len(self.shift_manager)):
+            t = self.shift_manager[i]
+            shifts[i] = (t.shift_x, t.shift_y, t.shift_z)
+        channels = channels_from_raw(files, shifts, ref, tp, self._raw_wavelength_override)
+        doc = build_landmarks(channels, centre, lock_xy=locked, reference_time_point=tp)
+        try:
+            written, backup = write_landmarks(doc, exp.root)
+            write_log(exp.root, log_record(
+                experiment_root=exp.root,
+                channels=channels,
+                centre_xyz=centre,
+                lock_xy=locked,
+                reference_time_point=tp,
+                landmarks_path=written,
+                backup_path=backup,
+                source="gui",
+                registration={
+                    "algorithm": self.combo_algorithm.currentText(),
+                    "search_range_xy": self.spin_sr_xy.value(),
+                    "search_range_z": self.spin_sr_z.value(),
+                    "confidence": {
+                        files[i].channel: c for i, c in self._confidence_scores.items()
+                        if i < len(files)
+                    },
+                },
+            ))
+        except OSError as exc:
+            QMessageBox.critical(self, "Write failed", f"Could not write landmarks:\n{exc}")
+            return
+
+        msg = f"Wrote {written}"
+        if backup:
+            msg += f"\n\nPrevious file backed up as {backup.name}"
+        QMessageBox.information(self, "Landmarks written", msg)
 
     # ------------------------------------------------------------------ #
     # Callbacks — Data Loading
@@ -1167,7 +1668,12 @@ class ChromaticShiftWidget(QWidget):
         except Exception:
             pass
 
-    def _populate_file_table(self, files: list[Path]) -> None:
+    def _populate_file_table(
+        self,
+        files: list[Path],
+        display_names: list[str] | None = None,
+        reference_row: int = 0,
+    ) -> None:
         # Clear existing radio buttons from group
         for btn in self.ref_button_group.buttons():
             self.ref_button_group.removeButton(btn)
@@ -1180,10 +1686,13 @@ class ChromaticShiftWidget(QWidget):
             chk.setChecked(True)
             self.file_table.setCellWidget(i, 0, chk)
 
-            # Filename
-            item = QTableWidgetItem(files[i].name)
+            # Filename (raw mode shows "ch0-561": every raw file is Cam_*_NNNNN.lux.h5)
+            name = display_names[i] if display_names else files[i].name
+            item = QTableWidgetItem(name)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
             item.setData(Qt.UserRole, str(files[i]))  # store full path
+            item.setData(Qt.UserRole + 1, name)
+            item.setToolTip(str(files[i]))
             self.file_table.setItem(i, 1, item)
 
             # Channel order
@@ -1194,7 +1703,7 @@ class ChromaticShiftWidget(QWidget):
 
             # Reference radio
             radio = QRadioButton()
-            if i == 0:
+            if i == reference_row:
                 radio.setChecked(True)
             self.ref_button_group.addButton(radio, i)
             self.file_table.setCellWidget(i, 3, radio)
@@ -1222,6 +1731,7 @@ class ChromaticShiftWidget(QWidget):
         # Gather selected files in channel order.
         rows = self.file_table.rowCount()
         selected: list[tuple[int, Path, str]] = []  # (order, path, colormap)
+        display_names: dict[Path, str] = {}
         ref_row = self.ref_button_group.checkedId()
 
         for i in range(rows):
@@ -1230,6 +1740,7 @@ class ChromaticShiftWidget(QWidget):
                 continue
             order_spin: QSpinBox = self.file_table.cellWidget(i, 2)
             path = Path(self.file_table.item(i, 1).data(Qt.UserRole))
+            display_names[path] = self.file_table.item(i, 1).data(Qt.UserRole + 1) or path.name
             cmap_combo: QComboBox = self.file_table.cellWidget(i, 4)
             selected.append((order_spin.value(), path, cmap_combo.currentText()))
 
@@ -1248,7 +1759,7 @@ class ChromaticShiftWidget(QWidget):
                 self._h5_file_manager = H5FileManager()
                 for _, path, cmap in selected:
                     loaders.append(H5Loader(path, self._h5_file_manager))
-                    filenames.append(path.name)
+                    filenames.append(display_names.get(path, path.name))
                     colormaps.append(cmap)
                 # Auto-fill voxel sizes from reference channel H5 metadata.
                 ref_loader_idx = 0
@@ -1318,6 +1829,14 @@ class ChromaticShiftWidget(QWidget):
                 break
 
         self.shift_manager.init_channels(filenames, ref_channel, colormaps)
+        if self._is_raw_mode():
+            self._raw_loaded_files = [
+                self._raw_files_by_path[str(path)]
+                for _, path, _ in selected
+                if str(path) in self._raw_files_by_path
+            ]
+        else:
+            self._raw_loaded_files = []
 
         # Configure pyramid range controls and add layers to napari.
         self._setup_pyramid_controls()
@@ -1344,6 +1863,7 @@ class ChromaticShiftWidget(QWidget):
         self.spin_reg_roi_x.setValue(nx)
         self.spin_reg_roi_y.setValue(min(DEFAULT_ROI_Y, ny))
         self.spin_reg_roi_z.setValue(nz)
+        self._apply_xy_lock_state()
 
     # ---- Pyramid Level Range ---------------------------------------- #
 
@@ -1488,7 +2008,8 @@ class ChromaticShiftWidget(QWidget):
                 spin = QSpinBox()
                 spin.setRange(-9999, 9999)
                 spin.setValue(getattr(t, f"shift_{axis}"))
-                spin.setEnabled(not t.is_reference)
+                locked_axis = axis in ("x", "y") and self._xy_locked()
+                spin.setEnabled(not t.is_reference and not locked_axis)
                 spin.valueChanged.connect(
                     self._make_shift_callback(i, axis)
                 )
@@ -1520,11 +2041,13 @@ class ChromaticShiftWidget(QWidget):
 
         self._suppress_mip_update = False
         self._update_mip_panel()
+        self._refresh_landmark_preview()
 
     def _make_shift_callback(self, channel_idx: int, axis: str):
         def _cb(value: int) -> None:
             self.shift_manager.set_shift(channel_idx, axis, value)
             self._update_mip_panel()
+            self._refresh_landmark_preview()
         return _cb
 
     def _on_reset_shifts(self) -> None:
@@ -1629,8 +2152,11 @@ class ChromaticShiftWidget(QWidget):
         # Where to write registration diagnostics (performance_log.txt): the
         # chosen output directory if one is set, else the input data directory.
         outdir_text = self.lbl_outdir.text().strip()
-        if outdir_text:
-            reg_log_dir: Path | None = Path(outdir_text)
+        if self._is_raw_mode():
+            # Never write logs inside the raw data folders.
+            reg_log_dir: Path | None = None
+        elif outdir_text:
+            reg_log_dir = Path(outdir_text)
         elif self.loaders:
             reg_log_dir = self.loaders[ref_idx].path.parent
         else:
@@ -1680,9 +2206,10 @@ class ChromaticShiftWidget(QWidget):
         low_confidence_channels: list[str] = []
         confidences: list[float] = []
 
+        locked = self._xy_locked()
         for ch_i, result in results:
-            self.shift_manager.set_shift(ch_i, "x", result.shift_x)
-            self.shift_manager.set_shift(ch_i, "y", result.shift_y)
+            self.shift_manager.set_shift(ch_i, "x", 0 if locked else result.shift_x)
+            self.shift_manager.set_shift(ch_i, "y", 0 if locked else result.shift_y)
             self.shift_manager.set_shift(ch_i, "z", result.shift_z)
             self._confidence_scores[ch_i] = result.confidence
             confidences.append(result.confidence)
@@ -2549,5 +3076,14 @@ class ChromaticShiftWidget(QWidget):
             self.chk_gaussian,
             self.radio_export_full,
             self.radio_export_roi,
+            self.combo_mode,
+            self.btn_select_raw,
+            self.combo_raw_tp,
+            self.chk_lock_xy,
         ]:
             w.setEnabled(enabled)
+        self.btn_choose_tile.setEnabled(enabled and self._raw_experiment is not None)
+        if enabled:
+            self._apply_xy_lock_state()
+        else:
+            self.btn_write_landmarks.setEnabled(False)

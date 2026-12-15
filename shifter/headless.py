@@ -22,6 +22,20 @@ A ``.txt`` file lists folders separated by commas and/or new lines; lines
 starting with ``#`` are ignored and relative paths are resolved against the
 text file's own folder. Folders are processed one after another; a failure in
 one folder is reported and the rest still run.
+
+Raw experiments (landmarks mode)
+--------------------------------
+A Luxendo *raw* experiment folder (one holding ``raw/stack_*`` folders) is
+detected automatically (or forced with ``--mode raw``). Instead of rewriting
+data, Shifter then:
+
+1. Picks the tile closest to the centre of the mosaic.
+2. Loads every channel of that tile at the reference timepoint
+   (``--ref-timepoint``, default: the first).
+3. Registers as above (brightest channel = reference, automatic ROI).
+4. Writes ``landmarks.lmvx.json`` at the experiment folder (an existing file is
+   backed up first) for the Image Processor's landmarks registration.
+   With ``--xy-range 0`` (the default) X and Y are locked: only Z is shifted.
 """
 
 from __future__ import annotations
@@ -320,13 +334,181 @@ def process_folder(
 
 
 # --------------------------------------------------------------------------- #
+# Raw experiments -> landmarks
+# --------------------------------------------------------------------------- #
+
+def process_raw_experiment(
+    folder: Path,
+    *,
+    ref_time_point: int | None = None,
+    algorithm: str = DEFAULT_ALGORITHM,
+    search_xy: int = DEFAULT_SEARCH_XY,
+    search_z: int = DEFAULT_SEARCH_Z,
+    roi_y: int = DEFAULT_ROI_Y,
+    use_gpu: bool | None = None,
+    stack: str | None = None,
+) -> Path:
+    """Register the centre tile of a raw experiment and write landmarks.
+
+    Returns the path of the written ``landmarks.lmvx.json``. XY is locked
+    (written equal to the reference) whenever *search_xy* is 0.
+    """
+    from shifter.data_loader import H5Loader, validate_channels
+    from shifter.h5_utils import H5FileManager
+    from shifter.landmarks import (
+        build_landmarks,
+        centre_voxel,
+        channels_from_raw,
+        log_record,
+        write_landmarks,
+        write_log,
+    )
+    from shifter.memory import release_memory
+    from shifter.raw_scanner import centre_tile, scan_raw_experiment
+    from shifter.registration import CONFIDENCE_LOW, gpu_available
+    from shifter.registration_runner import register_channels
+
+    exp = scan_raw_experiment(folder)
+    for w in exp.warnings:
+        print(f"  Note: {w}")
+    print(f"  {exp.summary()}")
+
+    tps = exp.time_points
+    if ref_time_point is None:
+        ref_time_point = tps[0]
+    elif ref_time_point not in tps:
+        raise ValueError(
+            f"Reference timepoint {ref_time_point} not found. Available: "
+            + ", ".join(str(t) for t in tps)
+        )
+
+    tile = exp.tile(stack) if stack else centre_tile(exp.tiles)
+    files = tile.channel_files(ref_time_point)
+    print(f"  Tile: {tile.stack}{'' if stack else ' (centre)'}  |  timepoint {ref_time_point}")
+    if len(files) < 2:
+        raise SkipFolder(
+            f"tile {tile.stack} has {len(files)} channel(s) at timepoint "
+            f"{ref_time_point}, nothing to register against"
+        )
+    missing = [f.channel for f in files if not f.wavelength]
+    if missing:
+        print(
+            "  WARNING: no wavelength found for channel(s) "
+            + ", ".join(missing) + "; their landmark notes will be empty."
+        )
+
+    file_manager = H5FileManager()
+    try:
+        loaders = [H5Loader(f.path, file_manager) for f in files]
+        ok, msg = validate_channels(loaders)
+        if not ok:
+            raise ValueError(msg)
+        shape = (
+            min(ld.shape[0] for ld in loaders),
+            min(ld.shape[1] for ld in loaders),
+            min(ld.shape[2] for ld in loaders),
+        )
+        roi = auto_roi(shape, roi_y)
+        z0, z1, y0, y1, x0, x1 = roi
+        if z1 - z0 < 2 * search_z or y1 - y0 < 2 * search_xy or x1 - x0 < 2 * search_xy:
+            raise ValueError(
+                f"Registration ROI ({x1 - x0}x{y1 - y0}x{z1 - z0} XYZ) is smaller "
+                f"than 2x the search range ({2 * search_xy}x{2 * search_xy}x"
+                f"{2 * search_z}). Reduce the search range or increase --roi-y."
+            )
+
+        print(f"  Channels ({len(files)}):")
+        brightness = channel_brightness(loaders, roi)
+        ref = int(np.argmax(brightness))
+        for i, (f, b) in enumerate(zip(files, brightness)):
+            tag = "  <- reference (brightest)" if i == ref else ""
+            print(f"    ch{f.channel} {f.wavelength or '?':>4}  mean={b:.1f}{tag}")
+
+        print(
+            f"  ROI: X=[{x0},{x1}) Y=[{y0},{y1}) Z=[{z0},{z1})  |  "
+            f"{algorithm}, search XY={search_xy} Z={search_z}"
+        )
+        if use_gpu is None:
+            use_gpu = gpu_available()
+        moving = [i for i in range(len(loaders)) if i != ref]
+        bar = _ProgressPrinter("Registration")
+        results = register_channels(
+            loaders, ref, moving, algorithm, {},
+            search_xy, search_z,
+            (y0, y1, x0, x1), z0, z1,
+            background_subtraction=False,
+            gaussian_smoothing=False,
+            use_gpu=use_gpu,
+            progress=bar,
+        )
+        bar.finish()
+        release_memory(use_gpu=use_gpu, context="registration")
+    finally:
+        file_manager.close_all()
+
+    lock_xy = search_xy == 0
+    shifts: dict[int, tuple[int, int, int]] = {}
+    record = []
+    for ch_i, r in results:
+        sx, sy = (0, 0) if lock_xy else (r.shift_x, r.shift_y)
+        shifts[ch_i] = (sx, sy, r.shift_z)
+        notes = []
+        if search_xy > 0 and (abs(r.shift_x) >= search_xy or abs(r.shift_y) >= search_xy):
+            notes.append("XY shift at search limit")
+        if search_z > 0 and abs(r.shift_z) >= search_z:
+            notes.append("Z shift at search limit")
+        if r.confidence < CONFIDENCE_LOW:
+            notes.append("low confidence")
+        warn = f"  WARNING: {', '.join(notes)}" if notes else ""
+        print(
+            f"    ch{files[ch_i].channel}: X={sx:+d} Y={sy:+d} Z={r.shift_z:+d}  "
+            f"confidence={r.confidence:.2f}{warn}"
+        )
+        record.append({
+            "channel": files[ch_i].channel,
+            "shift_xyz": [sx, sy, r.shift_z],
+            "confidence": r.confidence,
+            "warnings": notes,
+        })
+
+    centre = centre_voxel(shape)
+    channels = channels_from_raw(files, shifts, ref, ref_time_point)
+    doc = build_landmarks(channels, centre, lock_xy=lock_xy,
+                          reference_time_point=ref_time_point)
+    path, backup = write_landmarks(doc, exp.root)
+    if backup:
+        print(f"  Previous landmarks backed up to {backup.name}")
+    write_log(exp.root, log_record(
+        experiment_root=exp.root,
+        channels=channels,
+        centre_xyz=centre,
+        lock_xy=lock_xy,
+        reference_time_point=ref_time_point,
+        landmarks_path=path,
+        backup_path=backup,
+        source="headless",
+        registration={
+            "algorithm": algorithm,
+            "search_range_xy": search_xy,
+            "search_range_z": search_z,
+            "roi_zyx": {"z": [z0, z1], "y": [y0, y1], "x": [x0, x1]},
+            "reference_selection": "brightest (mean intensity)",
+            "channel_mean_intensity": brightness,
+            "results": record,
+        },
+    ))
+    return path
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m shifter.headless",
-        description="Register and export Luxendo H5 folders without opening napari.",
+        description="Register and export Luxendo H5 folders, or write landmarks for "
+                    "raw experiment folders, without opening napari.",
     )
     parser.add_argument(
         "inputs", nargs="+",
@@ -342,6 +524,12 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"Export RAM allocation percent (default {DEFAULT_RAM_PERCENT})")
     parser.add_argument("--no-pyramids", action="store_true",
                         help="Do not write low-resolution pyramid layers")
+    parser.add_argument("--mode", choices=["auto", "fused", "raw"], default="auto",
+                        help="fused: register and rewrite .lux.h5 files; raw: write "
+                             "landmarks.lmvx.json for a raw experiment folder; auto "
+                             "(default): raw when the folder holds raw/stack_* folders")
+    parser.add_argument("--ref-timepoint", type=int, default=None,
+                        help="Raw mode: reference timepoint (default: the first)")
     args = parser.parse_args(argv)
 
     from shifter.logging_setup import configure_logging
@@ -358,14 +546,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n[{i}/{len(folders)}] {folder}")
         t0 = time.monotonic()
         try:
-            out = process_folder(
-                folder,
-                search_xy=args.xy_range,
-                search_z=args.z_range,
-                roi_y=args.roi_y,
-                ram_percent=args.ram,
-                write_pyramids=not args.no_pyramids,
-            )
+            from shifter.raw_scanner import is_raw_experiment
+
+            raw = args.mode == "raw" or (args.mode == "auto" and is_raw_experiment(folder))
+            if raw:
+                print("  Raw experiment: writing landmarks for the centre tile")
+                out = process_raw_experiment(
+                    folder,
+                    ref_time_point=args.ref_timepoint,
+                    search_xy=args.xy_range,
+                    search_z=args.z_range,
+                    roi_y=args.roi_y,
+                )
+            else:
+                out = process_folder(
+                    folder,
+                    search_xy=args.xy_range,
+                    search_z=args.z_range,
+                    roi_y=args.roi_y,
+                    ram_percent=args.ram,
+                    write_pyramids=not args.no_pyramids,
+                )
             mins = (time.monotonic() - t0) / 60
             print(f"  Done in {mins:.1f} min -> {out}")
             outcomes.append((folder, f"OK      -> {out}"))

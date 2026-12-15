@@ -15,6 +15,11 @@ rem  For each folder: the brightest channel becomes the reference,
 rem  Mutual Information finds the shifts on the automatic ROI, and
 rem  corrected .lux.h5 files are written to a new folder next to the
 rem  source, named  <folder>_MMDDYY_HHMM_shifted
+rem
+rem  A raw experiment folder (one containing raw\stack_... folders) is
+rem  handled differently: the centre tile is registered and
+rem  landmarks.lmvx.json is written into the experiment folder for the
+rem  Luxendo Image Processor. No data is rewritten.
 rem ================================================================
 
 rem ================================================================
@@ -46,12 +51,24 @@ set "RAM_PERCENT=90"
 rem  Write low-resolution pyramid layers: yes or no.
 set "PYRAMIDS=yes"
 
+rem  What to do with each folder:
+rem    auto  = raw experiment folders -> landmarks, others -> shifted data
+rem    raw   = always write landmarks (folders must be raw experiments)
+rem    fused = always register and write shifted data
+set "MODE=auto"
+
+rem  Raw experiments: reference timepoint (e.g. 0). Leave empty to use
+rem  the first timepoint.
+set "REF_TIMEPOINT="
+
 rem ================================================================
 rem  Nothing below here should need changing
 rem ================================================================
 
 set "OPTS=--xy-range %XY_RANGE% --z-range %Z_RANGE% --roi-y %ROI_Y% --ram %RAM_PERCENT%"
 if /i "%PYRAMIDS%"=="no" set "OPTS=%OPTS% --no-pyramids"
+set "OPTS=%OPTS% --mode %MODE%"
+if defined REF_TIMEPOINT set "OPTS=%OPTS% --ref-timepoint %REF_TIMEPOINT%"
 
 if defined CONDA_ROOT goto :check_root
 
