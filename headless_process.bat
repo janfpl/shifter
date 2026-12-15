@@ -15,8 +15,14 @@ rem  For each folder: the brightest channel becomes the reference,
 rem  Mutual Information finds the shifts on the automatic ROI, and
 rem  corrected .lux.h5 files are written to a new folder next to the
 rem  source, named  <folder>_MMDDYY_HHMM_shifted
+rem
+rem  A raw experiment folder (one containing raw\stack_... folders) is
+rem  handled differently: the centre tile is registered and
+rem  landmarks.lmvx.json is written into the experiment folder for the
+rem  Luxendo Image Processor. No data is rewritten.
 rem  (If SHIFTS is set below, registration is skipped and those same
-rem  shifts are applied to every folder instead.)
+rem  shifts are applied to every fused folder instead; raw experiment
+rem  folders are skipped.)
 rem ================================================================
 
 rem ================================================================
@@ -48,6 +54,16 @@ set "RAM_PERCENT=90"
 rem  Write low-resolution pyramid layers: yes or no.
 set "PYRAMIDS=yes"
 
+rem  What to do with each folder:
+rem    auto  = raw experiment folders -> landmarks, others -> shifted data
+rem    raw   = always write landmarks (folders must be raw experiments)
+rem    fused = always register and write shifted data
+set "MODE=auto"
+
+rem  Raw experiments: reference timepoint (e.g. 0). Leave empty to use
+rem  the first timepoint.
+set "REF_TIMEPOINT="
+
 rem  Fixed shifts. Leave empty to find the shifts by registration.
 rem  If set, registration is skipped and the SAME shifts are applied to
 rem  every folder. Format: CHANNEL:X,Y,Z in voxels, several separated
@@ -63,6 +79,8 @@ rem ================================================================
 
 set "OPTS=--xy-range %XY_RANGE% --z-range %Z_RANGE% --roi-y %ROI_Y% --ram %RAM_PERCENT%"
 if /i "%PYRAMIDS%"=="no" set "OPTS=%OPTS% --no-pyramids"
+set "OPTS=%OPTS% --mode %MODE%"
+if defined REF_TIMEPOINT set "OPTS=%OPTS% --ref-timepoint %REF_TIMEPOINT%"
 if defined SHIFTS set "OPTS=%OPTS% --shift "%SHIFTS%""
 
 if defined CONDA_ROOT goto :check_root

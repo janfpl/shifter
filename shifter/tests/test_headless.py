@@ -217,6 +217,25 @@ def test_single_channel_folder_is_skipped() -> None:
         assert list(Path(d).glob("*_shifted")) == []
 
 
+
+def test_shift_with_raw_mode_is_rejected() -> None:
+    try:
+        headless.main(["somewhere", "--mode", "raw", "--shift", "1:0,0,1"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("--shift with --mode raw accepted")
+
+
+def test_shift_skips_raw_experiment_in_auto_mode() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        exp = Path(d) / "experiment"
+        (exp / "raw" / "stack_1_channel_0-561_obj_left").mkdir(parents=True)
+        assert headless.main([str(exp), "--shift", "1:0,0,1"]) == 0
+        assert not (exp / "landmarks.lmvx.json").exists()
+        assert list(Path(d).glob("*_shifted")) == []
+
+
 if __name__ == "__main__":
     tests = [v for k, v in dict(globals()).items() if k.startswith("test_")]
     failed = 0
