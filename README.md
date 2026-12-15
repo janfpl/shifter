@@ -302,6 +302,11 @@ When registration finishes it releases the working memory it allocated (several 
 
 Shifts can be edited manually via spinboxes in the shift table. Use the preview button to visualize the corrected sub-volume in napari before committing to a full export.
 
+The preview also adds an orthogonal-view panel below the volume. Its XY view is the single
+plane at the current Z slider position, so it changes as you scroll and as you edit Z shifts.
+The XZ and YZ views are maximum intensity projections along Y and X. Crosshairs mark the
+current Z.
+
 With *Show shifts in the main view* (on by default), each channel layer is moved by its
 shift, so the main XY view shows the corrected alignment as soon as you edit a shift. Nothing
 is recomputed; the layer is only displayed with an offset. Untick it to compare against the

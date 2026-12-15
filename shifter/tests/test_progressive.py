@@ -269,3 +269,47 @@ def test_preview_mip_with_shifted_main_view(qapp, loaded, monkeypatch) -> None:
     nz, ny, nx = w._mip_sub_dims
     xz_row = ny + w._mip_gap + (10 - 4)  # crosshair row in the XZ panel
     assert cross[xz_row, :nx].all()
+
+
+def test_compute_ortho_views_uses_plane_at_z() -> None:
+    from shifter.mip_panel import compute_ortho_views
+
+    vol = np.arange(4 * 3 * 2, dtype=np.uint16).reshape(4, 3, 2)
+    xy, xz, yz = compute_ortho_views(vol, 2)
+    np.testing.assert_array_equal(xy, vol[2])
+    np.testing.assert_array_equal(xz, vol.max(axis=1))
+    np.testing.assert_array_equal(yz, vol.max(axis=2).T)
+    np.testing.assert_array_equal(compute_ortho_views(vol, 99)[0], vol[3])  # clamped
+    np.testing.assert_array_equal(compute_ortho_views(vol, -5)[0], vol[0])
+
+
+def test_mip_xy_panel_follows_z_slider_and_z_shift(qapp, loaded, monkeypatch) -> None:
+    from qtpy.QtWidgets import QMessageBox
+
+    from shifter.utils import apply_integer_shift
+
+    viewer, w = loaded
+    for name in ("information", "warning", "critical"):
+        monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, **k: 0))
+    moving = 1 - w.shift_manager.reference_index
+    monkeypatch.setattr(w, "_get_roi_bounds", lambda: (100, 200, 100, 200))
+    w.spin_z_start.setValue(4)
+    w.spin_z_end.setValue(20)
+    viewer.dims.set_point(0, 10)
+    w._on_load_preview()
+
+    def xy_panel(ch):
+        _nz, ny, nx = w._mip_sub_dims
+        return viewer.layers[w._mip_channel_layer_names[ch]].data[:ny, :nx]
+
+    raw = w._raw_subvolumes[moving]
+    np.testing.assert_array_equal(xy_panel(moving), raw[10 - 4])
+
+    viewer.dims.set_point(0, 15)
+    np.testing.assert_array_equal(xy_panel(moving), raw[15 - 4])
+
+    # A Z shift changes the XY plane shown (it would not change a Z-MIP).
+    w.shift_table.cellWidget(moving, 4).setValue(3)
+    expected = apply_integer_shift(raw, (3, 0, 0))[15 - 4]
+    np.testing.assert_array_equal(xy_panel(moving), expected)
+    assert not np.array_equal(expected, raw[15 - 4])
