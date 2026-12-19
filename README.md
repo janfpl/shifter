@@ -271,6 +271,19 @@ be changed in the file table.
 - For H5 files, voxel sizes are auto-populated from embedded metadata if available
 - For BigTIFF directories containing a `.xml` sidecar, voxel sizes are extracted automatically
 
+**Navigating large data.** napari only reads the tiles in view, so zooming in to full
+resolution stays quick. Two options under the pyramid controls are on by default:
+
+- *Low resolution while zooming/panning/scrolling*: while you zoom, pan or scroll through Z,
+  a low-resolution copy is shown, held in RAM when it fits in 512 MiB per channel. Shortly
+  after you stop, the full-resolution image takes over. It applies to H5 data with pyramids,
+  and its layers appear as `… [low-res]` in the layer list.
+- *Load full resolution in the background*: napari reads full-resolution tiles in a
+  background thread, so the window doesn't freeze and the lower-resolution image stays on
+  screen until the sharp one is ready. This is napari's asynchronous rendering. Shifter
+  turns it on for its own session only, without changing your saved napari settings. Set
+  `NAPARI_ASYNC=0` before launching, or untick the box, if you see rendering glitches.
+
 ### 2. Register Channels
 
 Draw a rectangle ROI on the napari viewer and specify a Z sub-range to define the registration volume. Or click **Add registration ROI** to add a centred ROI and matching Z range; by default it spans the full X width, 2 voxels in Y at the midpoint, and the full Z depth, and the sizes can be changed under *Registration ROI size*. Select which channels to register against the reference, choose an algorithm (Mutual Information is the default), and run.
@@ -288,6 +301,16 @@ When registration finishes it releases the working memory it allocated (several 
 ### 3. Adjust Shifts
 
 Shifts can be edited manually via spinboxes in the shift table. Use the preview button to visualize the corrected sub-volume in napari before committing to a full export.
+
+The preview also adds an orthogonal-view panel below the volume. Its XY view is the single
+plane at the current Z slider position, so it changes as you scroll and as you edit Z shifts.
+The XZ and YZ views are maximum intensity projections along Y and X. Crosshairs mark the
+current Z.
+
+With *Show shifts in the main view* (on by default), each channel layer is moved by its
+shift, so the main XY view shows the corrected alignment as soon as you edit a shift. Nothing
+is recomputed; the layer is only displayed with an offset. Untick it to compare against the
+uncorrected data.
 
 ### 4. Export
 

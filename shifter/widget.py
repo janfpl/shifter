@@ -65,8 +65,13 @@ from shifter.h5_utils import (
     find_companion_header_files,
     scan_h5_files,
 )
-from shifter.mip_panel import assemble_channel_panel, build_crosshair_overlay, compute_mips
+from shifter.mip_panel import (
+    assemble_channel_panel,
+    build_crosshair_overlay,
+    compute_ortho_views,
+)
 from shifter.preview_engine import extract_subvolume, generate_preview
+from shifter.progressive import ProgressiveDisplay
 from shifter.headless import DEFAULT_ROI_Y, DEFAULT_SEARCH_XY, DEFAULT_SEARCH_Z
 from shifter.registration_runner import register_channels
 from shifter.landmarks import (
@@ -583,11 +588,17 @@ class ChromaticShiftWidget(QWidget):
         self._mip_channel_layer_names: list[str] = []
         self._mip_crosshair_name: str = "MIP Crosshairs"
         self._mip_sub_dims: tuple[int, int, int] | None = None  # (nz, ny, nx)
+        # Shifted preview volumes and the sub-volume Z their XY panel shows.
+        self._shifted_subvolumes: list[np.ndarray] = []
+        self._mip_xy_z: int | None = None
         self._mip_gap: int = 2
         self._mip_translate: tuple[int, int] = (0, 0)
         self._preview_z_start: int = 0
         self._suppress_mip_update: bool = False
         self._dims_connected: bool = False
+
+        # Low-res-first navigation for the multiscale channel layers.
+        self._progressive = ProgressiveDisplay(self.viewer)
 
         self._build_ui()
 
@@ -756,6 +767,28 @@ class ChromaticShiftWidget(QWidget):
         self.btn_apply_pyramid.clicked.connect(self._on_apply_pyramid_range)
         lay.addWidget(self.btn_apply_pyramid)
 
+        # -- Navigation responsiveness ------------------------------------ #
+        self.chk_lowres_nav = QCheckBox("Low resolution while zooming/panning/scrolling")
+        self.chk_lowres_nav.setChecked(True)
+        self.chk_lowres_nav.setToolTip(
+            "Show a fast low-resolution copy (held in RAM) while you zoom, pan\n"
+            "or scroll, and switch to full resolution shortly after you stop.\n"
+            "Applies to pyramid (H5) data."
+        )
+        self.chk_lowres_nav.toggled.connect(self._on_lowres_nav_toggled)
+        lay.addWidget(self.chk_lowres_nav)
+
+        self.chk_async_render = QCheckBox("Load full resolution in the background")
+        self.chk_async_render.setChecked(self._async_render_enabled())
+        self.chk_async_render.setToolTip(
+            "napari reads full-resolution tiles in a background thread, so the\n"
+            "window stays responsive and the current (lower-resolution) image\n"
+            "stays on screen until the sharper one is ready.\n"
+            "Untick if you see rendering glitches."
+        )
+        self.chk_async_render.toggled.connect(self._on_async_render_toggled)
+        lay.addWidget(self.chk_async_render)
+
         grp.setLayout(lay)
         return grp
 
@@ -885,6 +918,17 @@ class ChromaticShiftWidget(QWidget):
         lay.addWidget(
             QLabel("Positive X = right, Positive Y = down, Positive Z = higher index")
         )
+
+        self.chk_shift_main_view = QCheckBox("Show shifts in the main view")
+        self.chk_shift_main_view.setChecked(True)
+        self.chk_shift_main_view.setToolTip(
+            "Offset each channel layer by its shift so the main XY view shows\n"
+            "the corrected alignment as you edit shifts. This only moves the\n"
+            "layers on screen (no data is recomputed); untick to see the\n"
+            "uncorrected data."
+        )
+        self.chk_shift_main_view.toggled.connect(lambda _c: self._apply_shift_offsets())
+        lay.addWidget(self.chk_shift_main_view)
 
         # Confidence guidance text
         self.lbl_confidence_guide = QLabel(GUIDANCE_TEXT)
@@ -1279,6 +1323,7 @@ class ChromaticShiftWidget(QWidget):
         """Unload all channels and clear the tables and channel layers."""
         self._close_loaders()
         self._on_clear_preview()
+        self._progressive.detach()
         layers_to_remove = [l for l in self.viewer.layers if l.name.startswith("ch")]
         for l in layers_to_remove:
             self.viewer.layers.remove(l)
@@ -1724,6 +1769,7 @@ class ChromaticShiftWidget(QWidget):
         self._on_clear_preview()
 
         # Remove existing image layers.
+        self._progressive.detach()
         layers_to_remove = [l for l in self.viewer.layers if l.name.startswith("ch")]
         for l in layers_to_remove:
             self.viewer.layers.remove(l)
@@ -1923,7 +1969,8 @@ class ChromaticShiftWidget(QWidget):
 
     def _reload_layers_with_pyramid_range(self) -> None:
         """Remove and re-add channel layers using the current pyramid range."""
-        # Remove existing channel layers.
+        # Remove existing channel layers (and their low-res companions).
+        self._progressive.detach()
         to_remove = [l for l in self.viewer.layers if l.name.startswith("ch")]
         for l in to_remove:
             self.viewer.layers.remove(l)
@@ -1935,7 +1982,9 @@ class ChromaticShiftWidget(QWidget):
                 and hasattr(loader, "num_levels")
                 and loader.num_levels > 1
             ):
-                subset = loader.multiscale_subset(
+                # Display-tiled arrays: napari then reads only the tiles in
+                # view instead of 64 whole planes per zoomed-in redraw.
+                subset = loader.display_subset(
                     self._pyramid_min_level,
                     self._pyramid_max_level,
                 )
@@ -1958,13 +2007,17 @@ class ChromaticShiftWidget(QWidget):
                     )
             else:
                 layer = self.viewer.add_image(
-                    loader.dask_array,
+                    getattr(loader, "display_array", loader.dask_array),
                     name=f"ch{i}_{t.filename}",
                     colormap=t.colormap,
                     blending="additive",
                     visible=True,
                 )
             layer.reset_contrast_limits()
+
+        self._apply_shift_offsets()
+        if self.chk_lowres_nav.isChecked():
+            self._progressive.attach(self._channel_layers())
 
     def _close_loaders(self) -> None:
         for ld in self.loaders:
@@ -2040,15 +2093,70 @@ class ChromaticShiftWidget(QWidget):
         self.lbl_confidence_guide.setVisible(has_confidence)
 
         self._suppress_mip_update = False
+        self._apply_shift_offsets()
         self._update_mip_panel()
         self._refresh_landmark_preview()
 
     def _make_shift_callback(self, channel_idx: int, axis: str):
         def _cb(value: int) -> None:
             self.shift_manager.set_shift(channel_idx, axis, value)
+            self._apply_shift_offsets()
             self._update_mip_panel()
             self._refresh_landmark_preview()
         return _cb
+
+    def _channel_layers(self) -> list[Any]:
+        """The full-volume channel layers, in channel order (missing ones skipped)."""
+        layers = []
+        for i in range(len(self.shift_manager)):
+            name = f"ch{i}_{self.shift_manager[i].filename}"
+            if name in self.viewer.layers:
+                layers.append(self.viewer.layers[name])
+        return layers
+
+    def _apply_shift_offsets(self) -> None:
+        """Translate each channel layer by its shift (or back to 0).
+
+        Moving the layer is a display transform only - nothing is re-read or
+        recomputed - so the main XY view follows shift edits instantly.  It
+        uses the same sign convention as ``apply_integer_shift``: positive
+        shifts move the data toward higher indices.
+        """
+        show = getattr(self, "chk_shift_main_view", None)
+        show = show is None or show.isChecked()
+        for i in range(len(self.shift_manager)):
+            name = f"ch{i}_{self.shift_manager[i].filename}"
+            if name not in self.viewer.layers:
+                continue
+            layer = self.viewer.layers[name]
+            t = self.shift_manager[i]
+            zyx = tuple(float(v) for v in t.shift_zyx) if show else (0.0, 0.0, 0.0)
+            translate = (0.0,) * (layer.ndim - 3) + zyx
+            if tuple(layer.translate) != translate:
+                layer.translate = translate
+        self._progressive.sync_companions()
+
+    # ---- Navigation responsiveness ---------------------------------- #
+
+    @staticmethod
+    def _async_render_enabled() -> bool:
+        try:
+            from napari.settings import get_settings
+
+            return bool(get_settings().experimental.async_)
+        except Exception:
+            return False
+
+    def _on_async_render_toggled(self, checked: bool) -> None:
+        try:
+            from napari.settings import get_settings
+
+            get_settings().experimental.async_ = bool(checked)
+        except Exception as exc:
+            logger.warning("Could not change napari async rendering: %s", exc)
+
+    def _on_lowres_nav_toggled(self, checked: bool) -> None:
+        self._progressive.set_enabled(checked, self._channel_layers())
 
     def _on_reset_shifts(self) -> None:
         self.shift_manager.reset_all()
@@ -2459,6 +2567,8 @@ class ChromaticShiftWidget(QWidget):
             pass
 
         self._raw_subvolumes.clear()
+        self._shifted_subvolumes = []
+        self._mip_xy_z = None
         self._mip_sub_dims = None
         self._disconnect_dims_events()
 
@@ -2474,6 +2584,9 @@ class ChromaticShiftWidget(QWidget):
         """Compute per-channel MIP panels and add them as napari layers."""
         nz, ny, nx = shifted_volumes[0].shape
         self._mip_sub_dims = (nz, ny, nx)
+        self._shifted_subvolumes = list(shifted_volumes)
+        sub_z = self._current_sub_z()
+        self._mip_xy_z = sub_z
 
         # Position the MIP panels below the full volume.
         full_y = self.loaders[0].shape[1] if self.loaders else 0
@@ -2493,8 +2606,8 @@ class ChromaticShiftWidget(QWidget):
 
         # Create a per-channel MIP layer for each channel.
         for i, (vol, cmap) in enumerate(zip(shifted_volumes, colormaps)):
-            mip_xy, mip_xz, mip_yz = compute_mips(vol)
-            panel = assemble_channel_panel(mip_xy, mip_xz, mip_yz, gap=self._mip_gap)
+            plane_xy, mip_xz, mip_yz = compute_ortho_views(vol, sub_z)
+            panel = assemble_channel_panel(plane_xy, mip_xz, mip_yz, gap=self._mip_gap)
             t = self.shift_manager[i]
             layer_name = f"MIP ch{i}_{t.filename}"
             self._mip_channel_layer_names.append(layer_name)
@@ -2506,7 +2619,9 @@ class ChromaticShiftWidget(QWidget):
                 translate=self._mip_translate,
                 interpolation2d="nearest",
             )
-            mip_layer.reset_contrast_limits()
+            # Contrast from the whole volume, so scrolling Z does not need
+            # re-contrasting and planes are comparable.
+            mip_layer.contrast_limits = self._panel_contrast(vol)
 
         # Add crosshair overlay on top.
         crosshair = self._build_crosshair_image()
@@ -2528,8 +2643,7 @@ class ChromaticShiftWidget(QWidget):
         if self._mip_sub_dims is None:
             return np.zeros((1, 1), dtype=np.float32)
         nz, ny, nx = self._mip_sub_dims
-        current_z = int(self.viewer.dims.current_step[0])
-        sub_z = max(0, min(current_z - self._preview_z_start, nz - 1))
+        sub_z = self._current_sub_z()
         return build_crosshair_overlay(
             ny, nx, nz,
             center_y=ny // 2,
@@ -2537,6 +2651,39 @@ class ChromaticShiftWidget(QWidget):
             center_z=sub_z,
             gap=self._mip_gap,
         )
+
+    def _current_sub_z(self) -> int:
+        """Current viewer Z as an index into the preview sub-volume (clamped)."""
+        if self._mip_sub_dims is None:
+            return 0
+        nz = self._mip_sub_dims[0]
+        # World Z (not the slider index): channel layers may be translated by
+        # their shift, so the slider range need not start at 0.
+        current_z = int(round(float(self.viewer.dims.point[0])))
+        return max(0, min(current_z - self._preview_z_start, nz - 1))
+
+    @staticmethod
+    def _panel_contrast(vol: np.ndarray) -> tuple[float, float]:
+        lo, hi = float(vol.min()), float(vol.max())
+        return (lo, hi) if hi > lo else (lo, lo + 1.0)
+
+    def _update_mip_xy_planes(self) -> None:
+        """Swap the XY plane of each channel panel for the current Z."""
+        if self._mip_sub_dims is None or not self._shifted_subvolumes:
+            return
+        sub_z = self._current_sub_z()
+        if sub_z == self._mip_xy_z:
+            return
+        self._mip_xy_z = sub_z
+        _nz, ny, nx = self._mip_sub_dims
+        for i, vol in enumerate(self._shifted_subvolumes):
+            layer_name = f"MIP ch{i}_{self.shift_manager[i].filename}"
+            if layer_name not in self.viewer.layers:
+                continue
+            layer = self.viewer.layers[layer_name]
+            panel = np.array(layer.data, copy=True)
+            panel[:ny, :nx] = vol[sub_z]
+            layer.data = panel
 
     def _update_mip_panel(self) -> None:
         """Re-apply current shifts to cached sub-volumes and refresh MIP layers."""
@@ -2555,13 +2702,16 @@ class ChromaticShiftWidget(QWidget):
 
         nz, ny, nx = shifted[0].shape
         self._mip_sub_dims = (nz, ny, nx)
+        self._shifted_subvolumes = shifted
+        sub_z = self._current_sub_z()
+        self._mip_xy_z = sub_z
 
-        # Update each per-channel MIP layer.
+        # Update each per-channel panel.
         for i, vol in enumerate(shifted):
             t = self.shift_manager[i]
             layer_name = f"MIP ch{i}_{t.filename}"
-            mip_xy, mip_xz, mip_yz = compute_mips(vol)
-            panel = assemble_channel_panel(mip_xy, mip_xz, mip_yz, gap=self._mip_gap)
+            plane_xy, mip_xz, mip_yz = compute_ortho_views(vol, sub_z)
+            panel = assemble_channel_panel(plane_xy, mip_xz, mip_yz, gap=self._mip_gap)
             try:
                 self.viewer.layers[layer_name].data = panel
             except KeyError:
@@ -2584,9 +2734,10 @@ class ChromaticShiftWidget(QWidget):
                 pass
 
     def _on_dims_changed(self, event: Any = None) -> None:
-        """Redraw crosshairs when the Z slider moves."""
+        """Follow the Z slider: new XY plane and redrawn crosshairs."""
         if self._mip_sub_dims is None:
             return
+        self._update_mip_xy_planes()
         crosshair = self._build_crosshair_image()
         try:
             self.viewer.layers[self._mip_crosshair_name].data = crosshair

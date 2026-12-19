@@ -1,17 +1,18 @@
-"""Max intensity projection (MIP) panel with L-shaped orthogonal views.
+"""Orthogonal-view panel: XY plane plus XZ / YZ max intensity projections.
 
-Computes MIPs along Z, Y, and X axes and assembles them into an
-ImageJ-style ortho layout.  Each channel is returned as a separate
-grayscale panel so that napari can composite them with additive
-blending, allowing individual channel toggling and contrast adjustment.
+Assembles an ImageJ-style ortho layout.  The XY view is the single plane at
+the current Z (so it changes with Z shifts and follows the Z slider); the XZ
+and YZ views are MIPs along Y and X.  Each channel is returned as a separate
+grayscale panel so that napari can composite them with additive blending,
+allowing individual channel toggling and contrast adjustment.
 
-    +--------+------+
-    |   XY   |  YZ  |
-    | (maxZ) |(maxX)|
-    +--------+------+
-    |   XZ   |      |
-    | (maxY) |      |
-    +--------+------+
+    +---------+------+
+    |   XY    |  YZ  |
+    |(plane Z)|(maxX)|
+    +---------+------+
+    |   XZ    |      |
+    | (maxY)  |      |
+    +---------+------+
 """
 
 from __future__ import annotations
@@ -43,6 +44,20 @@ def compute_mips(
     mip_xz = volume.max(axis=1)      # (Z, X)
     mip_yz = volume.max(axis=2).T    # (Z, Y) -> (Y, Z)
     return mip_xy, mip_xz, mip_yz
+
+
+def compute_ortho_views(
+    volume: np.ndarray,
+    z_index: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Like :func:`compute_mips`, but the XY view is the plane at ``z_index``.
+
+    ``z_index`` is clamped to the volume.  Returns ``(plane_xy, mip_xz,
+    mip_yz)`` with the same shapes as :func:`compute_mips`.
+    """
+    nz = volume.shape[0]
+    z = max(0, min(int(z_index), nz - 1))
+    return volume[z], volume.max(axis=1), volume.max(axis=2).T
 
 
 def assemble_channel_panel(

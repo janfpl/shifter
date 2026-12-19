@@ -13,6 +13,44 @@ import dask.array as da
 import numpy as np
 import tifffile
 
+# Dask chunk size (Y and X) used for the arrays napari *displays*.
+#
+# napari disables dask task fusion while it slices layers (to make its
+# opportunistic dask cache effective), so every displayed tile pulls in the
+# whole dask chunk(s) it overlaps.  The processing arrays use (64, Y, X) chunks
+# - 64 full planes - which meant that zooming in to full resolution read and
+# decompressed 64 complete XY planes per channel just to draw one small
+# region.  Display arrays therefore use small tiles aligned to the file's own
+# HDF5 chunks, so a zoomed-in view only reads the tiles it shows.
+DISPLAY_TILE_MIN = 256
+DISPLAY_TILE_CONTIGUOUS = 1024
+
+
+def display_chunks(
+    shape: tuple[int, ...], storage_chunks: tuple[int, ...] | None
+) -> tuple[int, int, int]:
+    """Dask chunks for viewing a (Z, Y, X) dataset in napari.
+
+    With on-disk (HDF5) chunking, Z keeps the stored chunk depth (HDF5 has to
+    decompress whole chunks anyway, and dask's cache then serves the other
+    planes of that band for free) and Y/X are whole multiples of the stored
+    chunk of at least ``DISPLAY_TILE_MIN`` pixels, so no stored chunk is split
+    between two dask chunks.  Contiguous data is read one plane at a time in
+    ``DISPLAY_TILE_CONTIGUOUS``-pixel tiles.
+    """
+    nz, ny, nx = (int(v) for v in shape[-3:])
+    if storage_chunks and len(storage_chunks) >= 3:
+        cz, cy, cx = (max(int(v), 1) for v in storage_chunks[-3:])
+        cy *= -(-DISPLAY_TILE_MIN // cy)
+        cx *= -(-DISPLAY_TILE_MIN // cx)
+    else:
+        cz, cy, cx = 1, DISPLAY_TILE_CONTIGUOUS, DISPLAY_TILE_CONTIGUOUS
+    return (
+        max(min(cz, nz), 1),
+        max(min(cy, ny), 1),
+        max(min(cx, nx), 1),
+    )
+
 
 class VolumeLoader(Protocol):
     """Protocol for lazy volume loaders.
@@ -54,12 +92,20 @@ class BigTIFFLoader:
         # Ensure 3D: tifffile may return (Z, Y, X) or (Y, X) for single-plane
         if self._zarr.ndim == 2:
             self._zarr = self._zarr[np.newaxis, ...]
+        # The store's native (per-page) chunks are what napari should read
+        # when showing one plane; see ``display_chunks``.
+        self._display = self._zarr
         # Re-chunk along Z for efficient slab reads
         self._zarr = self._zarr.rechunk({0: chunk_z, 1: -1, 2: -1})
 
     @property
     def dask_array(self) -> da.Array:
         return self._zarr
+
+    @property
+    def display_array(self) -> da.Array:
+        """Array for napari display, chunked per page rather than 64 planes."""
+        return self._display
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -122,19 +168,36 @@ class H5Loader:
 
         # Multiscale arrays (full-res + pyramid levels).
         self._multiscale: list[da.Array] = [self._dask]
+        self._display_levels: list[da.Array] = [self._display_level(data_ds)]
         self._pyramid_levels = detect_pyramid_levels(self._h5)
         for level_name, _fw, _fh, _fd in self._pyramid_levels:
             ds = self._h5[level_name]
             arr = da.from_array(ds, chunks=(min(chunk_z, ds.shape[0]), -1, -1))
             self._multiscale.append(arr)
+            self._display_levels.append(self._display_level(ds))
 
         # Parse metadata.
         self._metadata = parse_h5_metadata(self._h5)
+
+    @staticmethod
+    def _display_level(ds: Any) -> da.Array:
+        """Lazy array of one H5 dataset, tiled for napari display."""
+        shape = tuple(ds.shape)
+        stored = getattr(ds, "chunks", None)
+        if len(shape) == 2:
+            chunks = display_chunks((1, *shape), (1, *stored) if stored else None)
+            return da.from_array(ds, chunks=chunks[1:])[np.newaxis, ...]
+        return da.from_array(ds, chunks=display_chunks(shape, stored))
 
     @property
     def dask_array(self) -> da.Array:
         """Full-resolution dask array (Z, Y, X)."""
         return self._dask
+
+    @property
+    def display_array(self) -> da.Array:
+        """Full-resolution array for napari display (small tiles)."""
+        return self._display_levels[0]
 
     @property
     def multiscale(self) -> list[da.Array]:
@@ -174,6 +237,17 @@ class H5Loader:
         if max_level is None:
             max_level = len(self._multiscale) - 1
         return self._multiscale[min_level : max_level + 1]
+
+    def display_subset(
+        self, min_level: int = 0, max_level: int | None = None
+    ) -> list[da.Array]:
+        """Like :meth:`multiscale_subset`, but the display-tiled arrays.
+
+        Use these for napari layers; keep :attr:`multiscale` for processing.
+        """
+        if max_level is None:
+            max_level = len(self._display_levels) - 1
+        return self._display_levels[min_level : max_level + 1]
 
     def level_descriptions(self) -> list[str]:
         """Return human-readable descriptions for each pyramid level."""
